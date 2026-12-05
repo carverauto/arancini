@@ -27,8 +27,3 @@ This order is required because `arancini` depends on `arancini-lib`.
 
 Tagged `v*` pushes also build and push
 `registry.carverauto.dev/serviceradar/arancini`.
-
-## Tag-based publish
-
-Pushing a version tag such as `v0.7.6` triggers crate publish and the container
-build.

@@ -22,7 +22,7 @@ Arancini is a high-performance fork of [Risotto](https://github.com/nxthdr/risot
 
 The fastest way to deploy Arancini is via Docker. The following command displays the help menu:
 ```bash
-docker run registry.carverauto.dev/serviceradar/arancini:v0.7.5 --help
+docker run registry.carverauto.dev/serviceradar/arancini:v0.7.7 --help
 ```
 
 To run with default parameters (BMP on `:4000`, Metrics on `:8080`):
@@ -30,7 +30,7 @@ To run with default parameters (BMP on `:4000`, Metrics on `:8080`):
 docker run \
   -p 4000:4000 \
   -p 8080:8080 \
-  registry.carverauto.dev/serviceradar/arancini:v0.7.5
+  registry.carverauto.dev/serviceradar/arancini:v0.7.7
 ```
 
 Monitoring is available via the Prometheus endpoint at `http://localhost:8080/metrics`.
@@ -115,7 +115,11 @@ Use the report to capture current throughput and latency numbers for your target
 
 ## NATS JetStream mTLS
 
-Arancini supports TLS and mutual TLS for the NATS JetStream sidecar path.
+The standalone Arancini collector supports TLS and PEM-based mutual TLS for
+NATS JetStream. With TLS 1.3, it prefers the hybrid `X25519MLKEM768` key
+exchange and retains classical groups for brokers that require them.
+ServiceRadar's BMP collector uses a separate NATS transport and requires no
+`arancini-lib` upgrade for this rollout.
 
 Example:
 

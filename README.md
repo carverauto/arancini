@@ -116,6 +116,8 @@ Use the report to capture current throughput and latency numbers for your target
 ## NATS JetStream mTLS
 
 Arancini supports TLS and mutual TLS for the NATS JetStream sidecar path.
+TLS prefers the hybrid `X25519MLKEM768` key exchange and can connect to brokers
+that require it. Classical groups remain available for older brokers.
 
 Example:
 

@@ -132,7 +132,7 @@ pub fn decode_updates(message: RouteMonitoring, metadata: UpdateMetadata) -> Opt
 
     let shared_attrs = Arc::new(UpdateAttributes {
         origin: attributes.origin().to_string(),
-        as_path: new_path(attributes.as_path().cloned()),
+        as_path: new_path(attributes.effective_as_path()),
         next_hop: attributes.next_hop().map(map_to_ipv6),
         multi_exit_discriminator: attributes.multi_exit_discriminator(),
         local_preference: attributes.local_preference(),
@@ -145,11 +145,9 @@ pub fn decode_updates(message: RouteMonitoring, metadata: UpdateMetadata) -> Opt
         large_communities: extract_large_communities(&communities),
         originator_id: attributes.origin_id().map(u32::from),
         cluster_list: attributes.clusters().map_or_else(Vec::new, |c| c.to_vec()),
-        mp_reach_afi: attributes.get_reachable_nlri().map(|nlri| match nlri.afi {
-            bgpkit_parser::models::Afi::Ipv4 => 1u16,
-            bgpkit_parser::models::Afi::Ipv6 => 2u16,
-            bgpkit_parser::models::Afi::LinkState => 16388u16,
-        }),
+        mp_reach_afi: attributes
+            .get_reachable_nlri()
+            .map(|nlri| u16::from(nlri.afi)),
         mp_reach_safi: attributes.get_reachable_nlri().map(|nlri| match nlri.safi {
             bgpkit_parser::models::Safi::Unicast => 1u8,
             bgpkit_parser::models::Safi::Multicast => 2u8,
@@ -157,11 +155,7 @@ pub fn decode_updates(message: RouteMonitoring, metadata: UpdateMetadata) -> Opt
         }),
         mp_unreach_afi: attributes
             .get_unreachable_nlri()
-            .map(|nlri| match nlri.afi {
-                bgpkit_parser::models::Afi::Ipv4 => 1u16,
-                bgpkit_parser::models::Afi::Ipv6 => 2u16,
-                bgpkit_parser::models::Afi::LinkState => 16388u16,
-            }),
+            .map(|nlri| u16::from(nlri.afi)),
         mp_unreach_safi: attributes
             .get_unreachable_nlri()
             .map(|nlri| match nlri.safi {
@@ -290,7 +284,8 @@ pub fn map_to_ipv6(ip: IpAddr) -> IpAddr {
     }
 }
 
-// Helper functions for extracting community data into simple types
+// Helper functions for extracting community data into simple types.
+// Extended communities are reported as (type, subtype, value), with the octets they have on the wire.
 fn extract_extended_communities(communities: &[MetaCommunity]) -> Vec<(u8, u8, Vec<u8>)> {
     communities
         .iter()
@@ -311,19 +306,19 @@ fn extract_extended_communities(communities: &[MetaCommunity]) -> Vec<(u8, u8, V
                         ))
                     }
                     bgpkit_parser::models::ExtendedCommunity::TransitiveIpv4Addr(ec)
-                    | bgpkit_parser::models::ExtendedCommunity::NonTransitiveIpv4Addr(ec) => {
-                        Some((
-                            type_byte,
-                            ec.subtype,
-                            [
-                                ec.global_admin.octets().as_slice(),
-                                ec.local_admin.as_slice(),
-                            ]
-                            .concat(),
-                        ))
-                    }
+                    | bgpkit_parser::models::ExtendedCommunity::NonTransitiveIpv4Addr(ec)
+                    | bgpkit_parser::models::ExtendedCommunity::FlowSpecRedirectIpv4(ec) => Some((
+                        type_byte,
+                        ec.subtype,
+                        [
+                            ec.global_admin.octets().as_slice(),
+                            ec.local_admin.as_slice(),
+                        ]
+                        .concat(),
+                    )),
                     bgpkit_parser::models::ExtendedCommunity::TransitiveFourOctetAs(ec)
-                    | bgpkit_parser::models::ExtendedCommunity::NonTransitiveFourOctetAs(ec) => {
+                    | bgpkit_parser::models::ExtendedCommunity::NonTransitiveFourOctetAs(ec)
+                    | bgpkit_parser::models::ExtendedCommunity::FlowSpecRedirectFourOctetAs(ec) => {
                         Some((
                             type_byte,
                             ec.subtype,
@@ -340,7 +335,7 @@ fn extract_extended_communities(communities: &[MetaCommunity]) -> Vec<(u8, u8, V
                     }
                     bgpkit_parser::models::ExtendedCommunity::FlowSpecTrafficRate(fs) => Some((
                         type_byte,
-                        0,
+                        0x06,
                         [
                             &fs.as_number.to_be_bytes()[..],
                             &fs.rate_bytes_per_sec.to_be_bytes()[..],
@@ -348,7 +343,9 @@ fn extract_extended_communities(communities: &[MetaCommunity]) -> Vec<(u8, u8, V
                         .concat(),
                     )),
                     bgpkit_parser::models::ExtendedCommunity::FlowSpecTrafficAction(fs) => {
-                        Some((type_byte, 0, vec![fs.sample as u8, fs.terminal as u8]))
+                        // The sample bit is 0x02 and the terminal bit 0x01 of the last octet.
+                        let flags = (u8::from(fs.sample) << 1) | u8::from(fs.terminal);
+                        Some((type_byte, 0x07, vec![0, 0, 0, 0, 0, flags]))
                     }
                     bgpkit_parser::models::ExtendedCommunity::FlowSpecRedirect(ec) => Some((
                         type_byte,
@@ -360,8 +357,33 @@ fn extract_extended_communities(communities: &[MetaCommunity]) -> Vec<(u8, u8, V
                         .concat(),
                     )),
                     bgpkit_parser::models::ExtendedCommunity::FlowSpecTrafficMarking(fs) => {
-                        Some((type_byte, 0, vec![fs.dscp]))
+                        Some((type_byte, 0x09, vec![0, 0, 0, 0, 0, fs.dscp]))
                     }
+                    bgpkit_parser::models::ExtendedCommunity::FlowSpecTrafficRatePackets(fs) => {
+                        Some((
+                            type_byte,
+                            0x0c,
+                            [
+                                &fs.as_number.to_be_bytes()[..],
+                                &fs.rate_packets_per_sec.to_be_bytes()[..],
+                            ]
+                            .concat(),
+                        ))
+                    }
+                    bgpkit_parser::models::ExtendedCommunity::FlowSpecRedirectToIpv4(fs) => Some((
+                        type_byte,
+                        0x0c,
+                        [&fs.target.octets()[..], &[0, u8::from(fs.copy)]].concat(),
+                    )),
+                    bgpkit_parser::models::ExtendedCommunity::MacMobility(mobility) => Some((
+                        type_byte,
+                        0x00,
+                        [
+                            &[u8::from(mobility.sticky), 0][..],
+                            &mobility.sequence.to_be_bytes()[..],
+                        ]
+                        .concat(),
+                    )),
                     bgpkit_parser::models::ExtendedCommunity::LinkBandwidth(lb) => Some((
                         type_byte,
                         0x04,

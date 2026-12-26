@@ -82,6 +82,7 @@ async fn test_route_monitoring() {
                 withdrawn_prefixes: vec![],
                 attributes: Attributes::default(),
             }),
+            tlvs: vec![],
         },
         vec![Update {
             time_received_ns: DateTime::from_timestamp(0, 0).unwrap(),

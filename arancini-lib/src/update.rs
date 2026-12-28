@@ -184,51 +184,78 @@ pub(crate) fn bmp_header_timestamp(time_bmp_header_ms: i64) -> DateTime<Utc> {
 
 pub(crate) fn valid_mp_reach_next_hop(nlri: &Nlri) -> bool {
     match (nlri.afi, nlri.safi) {
-        (Afi::Ipv4, Safi::Unicast | Safi::Multicast | Safi::UnicastMulticast | Safi::MplsLabel)
-        | (Afi::L2vpn, Safi::Evpn)
-        | (Afi::LinkState, Safi::LinkState) => matches!(
-            nlri.next_hop,
-            Some(
-                NextHopAddress::Ipv4(_)
-                    | NextHopAddress::Ipv6(_)
-                    | NextHopAddress::Ipv6LinkLocal(_, _)
+        (Afi::Ipv4, Safi::Unicast | Safi::Multicast | Safi::UnicastMulticast | Safi::MplsLabel) => {
+            matches!(
+                nlri.next_hop,
+                Some(
+                    NextHopAddress::Ipv4(_)
+                        | NextHopAddress::Ipv6(_)
+                        | NextHopAddress::Ipv6LinkLocal(_, _)
+                )
             )
-        ),
+        }
         (Afi::Ipv6, Safi::Unicast | Safi::Multicast | Safi::UnicastMulticast | Safi::MplsLabel) => {
             matches!(
                 nlri.next_hop,
                 Some(NextHopAddress::Ipv6(_) | NextHopAddress::Ipv6LinkLocal(_, _))
             )
         }
-        (Afi::Ipv4, Safi::MplsVpn | Safi::MulticastVpn) => match nlri.next_hop {
-            Some(NextHopAddress::Ipv4(_)) => true,
-            Some(NextHopAddress::VpnIpv6(rd, _)) => rd.0 == [0; 8],
-            Some(NextHopAddress::VpnIpv6LinkLocal(rd1, _, rd2, _)) => {
-                rd1.0 == [0; 8] && rd2.0 == [0; 8]
+        // The parser can return an ordinary IP hop for a VPNv6 prefix or
+        // keep a nonzero route distinguisher in a VPN next hop.
+        (afi @ (Afi::Ipv4 | Afi::Ipv6), Safi::MplsVpn | Safi::MulticastVpn) => {
+            match nlri.next_hop {
+                Some(NextHopAddress::Ipv4(_)) => afi == Afi::Ipv4,
+                Some(NextHopAddress::VpnIpv6(rd, _)) => rd.0 == [0; 8],
+                Some(NextHopAddress::VpnIpv6LinkLocal(rd1, _, rd2, _)) => {
+                    rd1.0 == [0; 8] && rd2.0 == [0; 8]
+                }
+                _ => false,
             }
-            _ => false,
-        },
-        (Afi::Ipv6, Safi::MplsVpn | Safi::MulticastVpn) => match nlri.next_hop {
-            Some(NextHopAddress::VpnIpv6(rd, _)) => rd.0 == [0; 8],
-            Some(NextHopAddress::VpnIpv6LinkLocal(rd1, _, rd2, _)) => {
-                rd1.0 == [0; 8] && rd2.0 == [0; 8]
-            }
-            _ => false,
-        },
-        (Afi::Ipv4 | Afi::Ipv6, Safi::FlowSpec | Safi::FlowSpecL3Vpn) => nlri.next_hop.is_none(),
-        _ => false,
+        }
+        // Other families have different next-hop encodings. Leave their
+        // validation to the parser and the session's warning checks.
+        _ => true,
     }
 }
 
-type RouteKey = ((u16, u8), IpAddr, u8, Option<u32>);
+type Family = (u16, u8);
+const CLASSIC: Family = (1, 1);
+type RouteKey = (Family, IpAddr, u8, Option<u32>);
 
-fn route_key(family: (u16, u8), prefix: &NetworkPrefix) -> RouteKey {
+fn family_of(nlri: Option<&Nlri>) -> Family {
+    nlri.map_or(CLASSIC, |n| (u16::from(n.afi), u8::from(n.safi)))
+}
+
+fn route_key(family: Family, prefix: &NetworkPrefix) -> RouteKey {
     (
         family,
         map_to_ipv6(prefix.prefix.network()),
         prefix.prefix.prefix_len(),
         prefix.path_id,
     )
+}
+
+fn overlap_keys(
+    announcements: [(Family, &[NetworkPrefix]); 2],
+    withdrawals: [(Family, &[NetworkPrefix]); 2],
+) -> Option<HashSet<RouteKey, RandomState>> {
+    let relevant = announcements.into_iter().filter(|(family, _)| {
+        withdrawals
+            .iter()
+            .any(|(other, prefixes)| other == family && !prefixes.is_empty())
+    });
+    let count = relevant
+        .clone()
+        .map(|(_, prefixes)| prefixes.len())
+        .sum::<usize>();
+    if count == 0 {
+        return None;
+    }
+    let mut keys = HashSet::with_capacity_and_hasher(count, RandomState::default());
+    for (family, prefixes) in relevant {
+        keys.extend(prefixes.iter().map(|prefix| route_key(family, prefix)));
+    }
+    Some(keys)
 }
 
 pub fn decode_updates(message: RouteMonitoring, metadata: UpdateMetadata) -> Option<Vec<Update>> {
@@ -305,20 +332,22 @@ pub fn decode_updates(message: RouteMonitoring, metadata: UpdateMetadata) -> Opt
         announced: false,
     };
 
-    let announced_keys = (announced_count > 0 && withdrawn_count > 0).then(|| {
-        let mut keys = HashSet::with_capacity_and_hasher(announced_count, RandomState::default());
-        keys.extend(
-            bgp_update
-                .announced_prefixes
-                .iter()
-                .map(|p| route_key((1, 1), p)),
-        );
-        if let Some(nlri) = reach {
-            let family = (u16::from(nlri.afi), u8::from(nlri.safi));
-            keys.extend(mp_announced.iter().map(|p| route_key(family, p)));
-        }
-        keys
-    });
+    // Only an announcement in the same AFI/SAFI can supersede a withdrawal.
+    // Keep the common disjoint-family UPDATE out of the hash table entirely.
+    let announced_keys = if announced_count == 0 || withdrawn_count == 0 {
+        None
+    } else {
+        overlap_keys(
+            [
+                (CLASSIC, &bgp_update.announced_prefixes),
+                (family_of(reach), mp_announced),
+            ],
+            [
+                (CLASSIC, &bgp_update.withdrawn_prefixes),
+                (family_of(unreach), mp_withdrawn),
+            ],
+        )
+    };
 
     // MP attributes belong to the NLRI in that carrier. Classic routes
     // sharing the UPDATE must keep their own family and next hop.
@@ -334,7 +363,7 @@ pub fn decode_updates(message: RouteMonitoring, metadata: UpdateMetadata) -> Opt
         (mp_announced, true, mp_hop, reach),
         (mp_withdrawn, false, None, unreach),
     ] {
-        let family = mp.map_or((1, 1), |nlri| (u16::from(nlri.afi), u8::from(nlri.safi)));
+        let family = family_of(mp);
         let mut iter = prefixes
             .iter()
             .filter(|prefix| {

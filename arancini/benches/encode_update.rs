@@ -78,5 +78,35 @@ fn negotiated(c: &mut Criterion) {
     }
     group.finish();
 }
-criterion_group!(benches, encode, path_churn, negotiated);
+fn mixed_routes(c: &mut Criterion) {
+    use arancini_lib::update::{decode_updates, new_metadata};
+    use bgpkit_parser::bmp::messages::BmpMessageBody;
+    use criterion::BatchSize;
+
+    let classic = (1..=64)
+        .flat_map(|i| [32, 192, 0, 2, i])
+        .collect::<Vec<u8>>();
+    let v6 = frames::ipv6(None, true);
+    let mut group = c.benchmark_group("route_projection");
+    for (label, mut frame) in [
+        ("disjoint", frames::update(0, &classic, &v6, false)),
+        ("overlap", frames::update_mixed(0, &classic, &[], &classic)),
+    ] {
+        let data = bgpkit_parser::parse_bmp_msg(&mut frame).unwrap();
+        let meta = new_metadata("192.0.2.1:11019".parse().unwrap(), &data).unwrap();
+        let BmpMessageBody::RouteMonitoring(message) = data.message_body else {
+            panic!("expected UPDATE")
+        };
+        group.bench_function(label, |b| {
+            b.iter_batched(
+                || (message.clone(), meta.clone()),
+                |(msg, metadata)| decode_updates(msg, metadata).unwrap(),
+                BatchSize::SmallInput,
+            )
+        });
+    }
+    group.finish();
+}
+
+criterion_group!(benches, encode, path_churn, negotiated, mixed_routes);
 criterion_main!(benches);

@@ -1,5 +1,6 @@
 #[path = "../tests/common/mod.rs"]
 mod common;
+#[allow(dead_code)]
 #[path = "../tests/frames/mod.rs"]
 mod frames;
 #[path = "../src/serializer.rs"]
@@ -39,7 +40,7 @@ fn path_churn(c: &mut Criterion) {
     let mut group = c.benchmark_group("route_tracking");
     for count in [1u32, 8192] {
         let mut update = common::route(4);
-        let (router, peer) = (update.router_addr, update.peer_addr);
+        let (router, peer) = (update.router_addr, update.peer_key());
         let mut memory = MemoryStore::new();
         for id in 0..count {
             update.path_id = Some(id);

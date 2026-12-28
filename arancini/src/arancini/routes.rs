@@ -1,10 +1,13 @@
 use super::*;
 
-fn curate_updates_in_shard(shard: &WorkerShardState, updates: Vec<Update>) -> Result<Vec<Update>> {
+pub(super) fn curate_updates_in_shard(
+    shard: &WorkerShardState,
+    updates: Vec<Update>,
+) -> Result<Vec<Update>> {
     let mut to_emit = Vec::new();
     let mut state = lock_worker_shard(shard)?;
     for update in updates {
-        if state.update(&update.router_addr, &update.peer_addr, &update)? {
+        if state.update(&update.router_addr, &update.peer_key(), &update)? {
             to_emit.push(update);
         }
     }
@@ -52,9 +55,11 @@ async fn process_peer_up_shard<S: UpdateSender>(
     metadata: UpdateMetadata,
 ) -> Result<()> {
     if let Some(shard) = shard {
+        let peer = metadata.peer_key();
+        let cutoff = chrono::Utc::now();
         {
             let mut state = lock_worker_shard(&shard)?;
-            state.add_peer(&metadata.router_socket.ip(), &metadata.peer_addr)?;
+            state.add_peer(&metadata.router_socket.ip(), &peer)?;
         }
 
         gauge!(
@@ -67,9 +72,15 @@ async fn process_peer_up_shard<S: UpdateSender>(
         let spawn_shard = shard.clone();
         let spawn_tx = tx.clone();
         monoio::spawn(async move {
-            if let Err(err) =
-                peer_up_withdraws_handler_shard(spawn_shard, spawn_tx, worker_id, metadata, 300)
-                    .await
+            if let Err(err) = peer_up_withdraws_handler_shard(
+                spawn_shard,
+                spawn_tx,
+                worker_id,
+                metadata,
+                cutoff,
+                300,
+            )
+            .await
             {
                 error!("arancini peer_up stale-withdraw handler failed: {}", err);
             }
@@ -79,24 +90,23 @@ async fn process_peer_up_shard<S: UpdateSender>(
     Ok(())
 }
 
-async fn peer_up_withdraws_handler_shard<S: UpdateSender>(
+pub(super) async fn peer_up_withdraws_handler_shard<S: UpdateSender>(
     shard: WorkerShardState,
     tx: S,
     worker_id: usize,
     metadata: UpdateMetadata,
+    cutoff: chrono::DateTime<chrono::Utc>,
     sleep_time: u64,
 ) -> Result<()> {
-    let startup = chrono::Utc::now();
     sleep(Duration::from_secs(sleep_time)).await;
 
     let stale_prefixes = {
-        let state = lock_worker_shard(&shard)?;
-        state
-            .store
-            .get_updates_by_peer(&metadata.router_socket.ip(), &metadata.peer_addr)
-            .into_iter()
-            .filter(|timed_prefix| timed_prefix.timestamp < startup.timestamp_millis())
-            .collect::<Vec<_>>()
+        let mut state = lock_worker_shard(&shard)?;
+        state.remove_stale_updates(
+            &metadata.router_socket.ip(),
+            &metadata.peer_key(),
+            cutoff.timestamp_millis(),
+        )?
     };
 
     let stale_count = stale_prefixes.len() as u64;
@@ -104,19 +114,9 @@ async fn peer_up_withdraws_handler_shard<S: UpdateSender>(
     counter!("risotto_arancini_worker_tx_updates_total", "worker" => worker_id.to_string())
         .increment(stale_count);
 
-    for prefix in &stale_prefixes {
-        let update = synthesize_withdraw_update(prefix, metadata.clone());
+    for prefix in stale_prefixes {
+        let update = synthesize_withdraw_update(&prefix, metadata.clone());
         tx.send(update).await?;
-    }
-
-    {
-        let mut state = lock_worker_shard(&shard)?;
-        for prefix in &stale_prefixes {
-            let update = synthesize_withdraw_update(prefix, metadata.clone());
-            state
-                .store
-                .update(&update.router_addr, &metadata.peer_addr, &update);
-        }
     }
 
     Ok(())
@@ -132,13 +132,13 @@ pub(super) async fn process_peer_down_shard<S: UpdateSender>(
     if let Some(shard) = shard {
         let synthetic_updates = {
             let mut state = lock_worker_shard(&shard)?;
-            let prefixes =
-                state.get_updates_by_peer(&metadata.router_socket.ip(), &metadata.peer_addr)?;
+            let peer = metadata.peer_key();
+            let prefixes = state.get_updates_by_peer(&metadata.router_socket.ip(), &peer)?;
             let synthetic_updates = prefixes
                 .into_iter()
                 .map(|prefix| synthesize_withdraw_update(&prefix, metadata.clone()))
                 .collect::<Vec<_>>();
-            state.remove_peer(&metadata.router_socket.ip(), &metadata.peer_addr)?;
+            state.remove_peer(&metadata.router_socket.ip(), &peer)?;
             synthetic_updates
         };
 

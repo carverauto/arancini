@@ -123,6 +123,8 @@ fn sample_update(
         peer_addr: map_to_ipv6(peer),
         peer_bgp_id: Ipv4Addr::new(203, 0, 113, 1),
         peer_asn: 64512 + worker as u32,
+        peer_type: 0,
+        peer_distinguisher: 0,
         prefix_addr: map_to_ipv6(prefix),
         prefix_len: 24,
         path_id: None,
@@ -283,7 +285,7 @@ fn worker_hot_path(worker_id: usize, updates_per_worker: u32) -> u64 {
         let key = i / 2 + (worker_id as u32 * 1_000_000);
         let update = sample_update(worker_id, key, announced, Arc::clone(&shared_attrs), ts);
         if state
-            .update(&update.router_addr, &update.peer_addr, &update)
+            .update(&update.router_addr, &update.peer_key(), &update)
             .unwrap_or(false)
         {
             serializer::serialize_update_into(&update, &mut out);

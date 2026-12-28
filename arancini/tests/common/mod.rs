@@ -12,6 +12,8 @@ pub fn route(path_length: usize) -> Update {
         peer_addr: "2001:db8::1".parse().unwrap(),
         peer_bgp_id: Ipv4Addr::new(198, 51, 100, 2),
         peer_asn: 64512,
+        peer_type: 0,
+        peer_distinguisher: 0,
         prefix_addr: Ipv4Addr::new(203, 0, 113, 0).into(),
         prefix_len: 24,
         path_id: None,

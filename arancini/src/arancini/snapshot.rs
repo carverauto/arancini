@@ -11,7 +11,7 @@ type SnapshotTx = crossfire::MAsyncTx<SnapshotFlavor>;
 type SnapshotRx = crossfire::AsyncRx<SnapshotFlavor>;
 
 #[derive(Debug)]
-enum SnapshotCommand {
+pub(super) enum SnapshotCommand {
     Persist {
         worker_id: usize,
         payload: Vec<u8>,
@@ -34,7 +34,7 @@ impl SnapshotBridge {
         Ok(bridge)
     }
 
-    fn bounded(size: usize) -> (Self, SnapshotRx) {
+    pub(super) fn bounded(size: usize) -> (Self, SnapshotRx) {
         let (tx, rx) = mpsc::bounded_async(size);
         (Self { tx }, rx)
     }
@@ -66,7 +66,7 @@ impl SnapshotBridge {
                 .set(self.tx.len() as f64 / capacity as f64);
         }
         gauge!("risotto_arancini_snapshot_queue_depth").set(self.tx.len() as f64);
-        match tokio::time::timeout(SNAPSHOT_RESTORE_REPLY_TIMEOUT, reply_rx).await {
+        match monoio::time::timeout(SNAPSHOT_RESTORE_REPLY_TIMEOUT, reply_rx).await {
             Ok(Ok(Ok(payload))) => Ok(payload),
             Ok(Ok(Err(err))) => Err(anyhow::anyhow!("{}", err)),
             Ok(Err(err)) => Err(anyhow::anyhow!(
@@ -143,14 +143,18 @@ fn install_restored_store(
     store: MemoryStore,
 ) -> Result<()> {
     let peers = store.get_peers();
-    for (router_addr, peer_addr) in &peers {
-        let updates = store.get_updates_by_peer(router_addr, peer_addr);
+    let mut counts: HashMap<(IpAddr, IpAddr), usize> = HashMap::new();
+    for (router_addr, peer) in &peers {
+        let updates = store.get_updates_by_peer(router_addr, peer);
+        *counts.entry((*router_addr, peer.peer_addr)).or_default() += updates.len();
+    }
+    for ((router_addr, peer_addr), count) in counts {
         gauge!(
             "risotto_state_updates",
             "router" => router_addr.to_string(),
             "peer" => peer_addr.to_string()
         )
-        .set(updates.len() as f64);
+        .set(count as f64);
     }
 
     let mut state = lock_worker_shard(shard)?;

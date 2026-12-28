@@ -1,10 +1,55 @@
-use bgpkit_parser::bmp::messages::{BmpMessage, PerPeerFlags, RouteMonitoring};
+use bgpkit_parser::bmp::messages::{BmpMessage, BmpPerPeerHeader, PerPeerFlags, RouteMonitoring};
 use bgpkit_parser::models::*;
 use chrono::{DateTime, TimeZone, Utc};
 use core::net::IpAddr;
+use serde::{Deserialize, Serialize};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use tracing::warn;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct PeerKey {
+    pub peer_type: u8,
+    pub peer_distinguisher: u64,
+    pub peer_addr: IpAddr,
+    pub peer_asn: u32,
+    pub peer_bgp_id: Ipv4Addr,
+}
+
+impl PeerKey {
+    pub fn new(
+        peer_type: u8,
+        peer_distinguisher: u64,
+        peer_addr: IpAddr,
+        peer_asn: u32,
+        peer_bgp_id: Ipv4Addr,
+    ) -> Self {
+        Self {
+            peer_type,
+            peer_distinguisher,
+            peer_addr: map_to_ipv6(peer_addr),
+            peer_asn,
+            peer_bgp_id,
+        }
+    }
+
+    pub fn normalized(self) -> Self {
+        Self {
+            peer_addr: map_to_ipv6(self.peer_addr),
+            ..self
+        }
+    }
+
+    pub(crate) fn from_per_peer_header(header: &BmpPerPeerHeader) -> Self {
+        Self::new(
+            u8::from(header.peer_type),
+            header.peer_distinguisher,
+            header.peer_ip,
+            header.peer_asn.to_u32(),
+            header.peer_bgp_id,
+        )
+    }
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct UpdateMetadata {
@@ -13,8 +58,22 @@ pub struct UpdateMetadata {
     pub peer_addr: IpAddr,
     pub peer_bgp_id: Ipv4Addr,
     pub peer_asn: u32,
+    pub peer_type: u8,
+    pub peer_distinguisher: u64,
     pub is_post_policy: bool,
     pub is_adj_rib_out: bool,
+}
+
+impl UpdateMetadata {
+    pub fn peer_key(&self) -> PeerKey {
+        PeerKey::new(
+            self.peer_type,
+            self.peer_distinguisher,
+            self.peer_addr,
+            self.peer_asn,
+            self.peer_bgp_id,
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -26,6 +85,8 @@ pub struct Update {
     pub peer_addr: IpAddr,
     pub peer_bgp_id: Ipv4Addr,
     pub peer_asn: u32,
+    pub peer_type: u8,
+    pub peer_distinguisher: u64,
     pub prefix_addr: IpAddr,
     pub prefix_len: u8,
     /// RFC 7911 path identifier. Zero is distinct from an ordinary route.
@@ -79,6 +140,16 @@ impl Update {
         };
         let ipv4 = self.prefix_len <= 32 && self.prefix_addr.to_canonical().is_ipv4();
         (afi.unwrap_or(if ipv4 { 1 } else { 2 }), safi.unwrap_or(1))
+    }
+
+    pub fn peer_key(&self) -> PeerKey {
+        PeerKey::new(
+            self.peer_type,
+            self.peer_distinguisher,
+            self.peer_addr,
+            self.peer_asn,
+            self.peer_bgp_id,
+        )
     }
 
     /// Generate a partition key for streaming pipelines based on router and peer
@@ -163,6 +234,8 @@ pub fn decode_updates(message: RouteMonitoring, metadata: UpdateMetadata) -> Opt
         peer_addr: map_to_ipv6(metadata.peer_addr),
         peer_bgp_id: metadata.peer_bgp_id,
         peer_asn: metadata.peer_asn,
+        peer_type: metadata.peer_type,
+        peer_distinguisher: metadata.peer_distinguisher,
         is_post_policy: metadata.is_post_policy,
         is_adj_rib_out: metadata.is_adj_rib_out,
         synthetic: false,
@@ -239,6 +312,8 @@ pub fn new_metadata(socket: SocketAddr, message: &BmpMessage) -> Option<UpdateMe
         peer_addr: peer.peer_ip,
         peer_bgp_id: peer.peer_bgp_id,
         peer_asn: peer.peer_asn.to_u32(),
+        peer_type: u8::from(pph.peer_type),
+        peer_distinguisher: pph.peer_distinguisher,
         is_post_policy,
         is_adj_rib_out,
     })

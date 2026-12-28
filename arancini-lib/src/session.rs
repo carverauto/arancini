@@ -2,13 +2,14 @@
 //! A path ID can itself look like a valid ordinary NLRI. A successful parse
 //! alone cannot disambiguate those messages.
 
+use crate::update::PeerKey;
 use anyhow::{Context, Result, ensure};
 use bgpkit_parser::bgp::{attributes::parse_attributes, parse_bgp_message};
 use bgpkit_parser::bmp::{
     BmpSession,
     messages::{
-        BmpMessage, BmpMessageBody, BmpMsgType, BmpPeerType, BmpPerPeerHeader, PeerFlags,
-        PerPeerFlags, RouteMonitoring, parse_bmp_common_header, parse_per_peer_header,
+        BmpMessage, BmpMessageBody, BmpMsgType, BmpPerPeerHeader, PeerFlags, PerPeerFlags,
+        RouteMonitoring, parse_bmp_common_header, parse_per_peer_header,
     },
 };
 use bgpkit_parser::error::BgpValidationWarning;
@@ -18,20 +19,8 @@ use bgpkit_parser::models::{
 use bgpkit_parser::parser::utils::ReadUtils;
 use bytes::{Buf, Bytes};
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr};
 
 type Family = (Afi, Safi);
-type Peer = (BmpPeerType, u64, IpAddr, u32, Ipv4Addr);
-
-fn peer(header: &BmpPerPeerHeader) -> Peer {
-    (
-        header.peer_type,
-        header.peer_distinguisher,
-        header.peer_ip,
-        header.peer_asn.into(),
-        header.peer_bgp_id,
-    )
-}
 
 #[derive(Default)]
 struct Negotiated {
@@ -43,12 +32,11 @@ struct Negotiated {
 /// directions, even if neither OPEN advertises the capability.
 #[derive(Default)]
 pub struct RouteSession {
-    peers: HashMap<Peer, Negotiated>,
+    peers: HashMap<PeerKey, Negotiated>,
 }
 
 impl RouteSession {
-    /// Also used by collectors with a custom BMP envelope / OPEN decoder.
-    pub fn observe(&mut self, message: &BmpMessage) {
+    fn observe(&mut self, message: &BmpMessage) {
         if matches!(message.message_body, BmpMessageBody::TerminationMessage(_)) {
             self.peers.clear();
             return;
@@ -72,34 +60,33 @@ impl RouteSession {
                     direction.peer_flags = PerPeerFlags::PeerFlags(flags);
                     negotiated.outbound = session.add_path_families(&direction).to_vec();
                 }
-                self.peers.insert(peer(&header), negotiated);
+                self.peers
+                    .insert(PeerKey::from_per_peer_header(&header), negotiated);
             }
             BmpMessageBody::PeerDownNotification(_) => {
-                self.peers.remove(&peer(&header));
+                self.peers.remove(&PeerKey::from_per_peer_header(&header));
             }
             _ => {}
         }
     }
 
-    /// Parse a BGP message after the collector has consumed its BMP headers.
-    pub fn route(&self, header: &BmpPerPeerHeader, data: &mut Bytes) -> Result<RouteMonitoring> {
+    fn route(&self, header: &BmpPerPeerHeader, data: &mut Bytes) -> Result<RouteMonitoring> {
         let asn_len = header.asn_length();
-        let (remaining, bgp_message) = if let Some(known) = self.peers.get(&peer(header)) {
-            let outbound = matches!(header.peer_flags,PerPeerFlags::PeerFlags(flags) if flags.is_adj_rib_out());
-            let families = if outbound {
-                &known.outbound
-            } else {
-                &known.inbound
-            };
-            negotiated_update(data, &asn_len, families)?
-        } else {
-            // Attachment mid-session has no OPENs. Retry only if the parser
-            // rejected the ordinary framing or reported broken NLRI.
-            parse_checked(data, &asn_len, false).or_else(|first| {
-                parse_checked(data, &asn_len, true)
-                    .with_context(|| format!("ADD-PATH retry after {first}"))
-            })?
-        };
+        let families = self
+            .peers
+            .get(&PeerKey::from_per_peer_header(header))
+            .map_or(&[][..], |known| {
+                let outbound = matches!(
+                    header.peer_flags,
+                    PerPeerFlags::PeerFlags(flags) if flags.is_adj_rib_out()
+                );
+                if outbound {
+                    &known.outbound
+                } else {
+                    &known.inbound
+                }
+            });
+        let (remaining, bgp_message) = negotiated_update(data, &asn_len, families)?;
         *data = remaining;
         Ok(RouteMonitoring {
             bgp_message,
@@ -147,15 +134,6 @@ fn check_nlri(attrs: &Attributes) -> Result<()> {
         }
     }
     Ok(())
-}
-
-fn parse_checked(data: &Bytes, asn: &AsnLength, add_path: bool) -> Result<(Bytes, BgpMessage)> {
-    let mut cursor = data.clone();
-    let message = parse_bgp_message(&mut cursor, add_path, asn)?;
-    if let BgpMessage::Update(u) = &message {
-        check_nlri(&u.attributes)?;
-    }
-    Ok((cursor, message))
 }
 
 fn word(data: &[u8]) -> Result<usize> {
@@ -216,7 +194,9 @@ fn negotiated_update(
     families: &[Family],
 ) -> Result<(Bytes, BgpMessage)> {
     if data.get(18) != Some(&2) {
-        return parse_checked(data, asn, false);
+        let mut cursor = data.clone();
+        let message = parse_bgp_message(&mut cursor, false, asn)?;
+        return Ok((cursor, message));
     }
     let length = word(&data[16..])?;
     ensure!(

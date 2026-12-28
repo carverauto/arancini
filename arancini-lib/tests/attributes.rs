@@ -37,6 +37,8 @@ fn decode_routes(attributes: &[u8], asn_length: AsnLength) -> Vec<Update> {
             peer_addr: IpAddr::V4(peer),
             peer_bgp_id: peer,
             peer_asn: 64500,
+            peer_type: 0,
+            peer_distinguisher: 0,
             is_post_policy: false,
             is_adj_rib_out: false,
         },

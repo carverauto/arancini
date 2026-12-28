@@ -99,15 +99,25 @@ fn family_specific_add_path_survives_mixed_updates(tc: TestCase) {
 fn malformed_multiprotocol_framing_is_never_silently_dropped() {
     for withdraw in [false, true] {
         let mut mp = ipv6(Some(0xf000_0001), withdraw);
-        let mut s = RouteSession::default();
-        let route = routes(&mut s, update(0, &[], &mp, withdraw));
+        let mut unnegotiated = RouteSession::default();
+        assert!(
+            unnegotiated
+                .decode(&mut update(0, &[], &mp, withdraw))
+                .is_err()
+        );
+        let mut negotiated = session(2);
+        let route = routes(&mut negotiated, update(0, &[], &mp, withdraw));
         assert_eq!(route.len(), 1);
         assert_eq!(route[0].path_id, Some(0xf000_0001));
         mp.pop();
         mp[2] -= 1;
-        assert!(s.decode(&mut update(0, &[], &mp, withdraw)).is_err());
         assert!(
-            session(2)
+            unnegotiated
+                .decode(&mut update(0, &[], &mp, withdraw))
+                .is_err()
+        );
+        assert!(
+            negotiated
                 .decode(&mut update(0, &[], &mp, withdraw))
                 .is_err()
         );
@@ -116,28 +126,34 @@ fn malformed_multiprotocol_framing_is_never_silently_dropped() {
 
 #[test]
 fn known_default_route_remains_ordinary_even_if_it_looks_like_a_path() {
-    let mut s = session(2);
     let ordinary = [0, 24, 192, 0, 2, 0];
-    let list = routes(&mut s, update(0, &ordinary, &[], false));
-    assert_eq!(list.len(), 3);
-    assert!(list.iter().all(|u| u.path_id.is_none()));
+    for withdraw in [false, true] {
+        for mut s in [RouteSession::default(), session(2)] {
+            let list = routes(&mut s, update(0, &ordinary, &[], withdraw));
+            assert_eq!(list.len(), 3);
+            assert!(list.iter().all(|u| u.path_id.is_none()));
+            assert!(list.iter().all(|u| u.announced != withdraw));
+        }
+    }
 }
 
 #[test]
 fn negotiated_plain_multiprotocol_default_routes_are_not_guessed_as_add_path() {
-    let mut s = session(1);
     for withdraw in [false, true] {
         let mut mp = ipv6(None, withdraw);
         mp.truncate(mp.len() - 13);
         mp.extend_from_slice(&[0, 24, 0x20, 1, 8, 0]);
         mp[2] = (mp.len() - 3) as u8;
-        let list = routes(&mut s, update(0, &[], &mp, withdraw));
-        assert_eq!(list.len(), 3);
-        assert_eq!(
-            list.iter().map(|u| u.prefix_len).collect::<Vec<_>>(),
-            [0, 24, 0]
-        );
-        assert!(list.iter().all(|u| u.path_id.is_none()));
+        for mut s in [RouteSession::default(), session(1)] {
+            let list = routes(&mut s, update(0, &[], &mp, withdraw));
+            assert_eq!(list.len(), 3);
+            assert_eq!(
+                list.iter().map(|u| u.prefix_len).collect::<Vec<_>>(),
+                [0, 24, 0]
+            );
+            assert!(list.iter().all(|u| u.path_id.is_none()));
+            assert!(list.iter().all(|u| u.announced != withdraw));
+        }
     }
 }
 
@@ -163,7 +179,7 @@ fn synthetic_updates_use_the_correct_family_for_mapped_ipv6_networks_and_multica
     let mut multicast = mapped.clone();
     std::sync::Arc::make_mut(&mut multicast.attrs).mp_reach_safi = Some(2);
     let mut store = MemoryStore::new();
-    let (router, peer) = (mapped.router_addr, mapped.peer_addr);
+    let (router, peer) = (mapped.router_addr, mapped.peer_key());
     for route in [mapped, multicast] {
         assert!(store.update(&router, &peer, &route));
     }
@@ -218,6 +234,108 @@ async fn processor_tracks_path_zero_and_withdraws_only_its_surviving_sibling() {
         );
         assert_eq!(route.address_family(), (2, 1));
     }
+    assert!(matches!(
+        rx.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+    ));
+}
+
+#[tokio::test]
+async fn distinct_peers_sharing_an_address_stay_isolated_through_withdrawals_and_snapshots() {
+    use arancini_lib::{process_bmp_message, state::new_state, state_store::memory::MemoryStore};
+    let mut session = RouteSession::default();
+    let state = new_state(MemoryStore::new());
+    let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+    let router = "192.0.2.3:11019".parse().unwrap();
+    let mp = ipv6(Some(7), false);
+
+    for mut frame in [
+        peer_up_for_peer(1, 0x0001_0000_0001, 2, 1, 2),
+        peer_up_for_peer(1, 0x0001_0000_0002, 2, 1, 2),
+        update_for_peer(1, 0x0001_0000_0001, 0, &[], &mp, false),
+        update_for_peer(1, 0x0001_0000_0002, 0, &[], &mp, false),
+    ] {
+        process_bmp_message(
+            Some(state.clone()),
+            tx.clone(),
+            router,
+            &mut session,
+            &mut frame,
+        )
+        .await
+        .unwrap();
+    }
+
+    for expected_rd in [0x0001_0000_0001_u64, 0x0001_0000_0002_u64] {
+        let route = rx.try_recv().unwrap();
+        assert_eq!(
+            (
+                route.peer_type,
+                route.peer_distinguisher,
+                route.path_id,
+                route.announced,
+                route.synthetic
+            ),
+            (1, expected_rd, Some(7), true, false)
+        );
+    }
+
+    let snapshot = {
+        let lock = state.lock().await;
+        postcard::to_allocvec(&lock.store).unwrap()
+    };
+    let restored: MemoryStore = postcard::from_bytes(&snapshot).unwrap();
+    let restored_state = new_state(restored);
+
+    let mut down_vrf1 = frame_for_peer(2, 1, 0x0001_0000_0001, 0, &[4]);
+    process_bmp_message(
+        Some(restored_state.clone()),
+        tx.clone(),
+        router,
+        &mut session,
+        &mut down_vrf1,
+    )
+    .await
+    .unwrap();
+
+    let w1 = rx.try_recv().unwrap();
+    assert_eq!(
+        (
+            w1.peer_type,
+            w1.peer_distinguisher,
+            w1.path_id,
+            w1.announced,
+            w1.synthetic
+        ),
+        (1, 0x0001_0000_0001, Some(7), false, true)
+    );
+    assert!(matches!(
+        rx.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+    ));
+
+    let mut down_vrf2 = frame_for_peer(2, 1, 0x0001_0000_0002, 0, &[4]);
+    process_bmp_message(
+        Some(restored_state.clone()),
+        tx,
+        router,
+        &mut session,
+        &mut down_vrf2,
+    )
+    .await
+    .unwrap();
+
+    let w2 = rx.try_recv().unwrap();
+    assert_eq!(
+        (
+            w2.peer_type,
+            w2.peer_distinguisher,
+            w2.path_id,
+            w2.announced,
+            w2.synthetic
+        ),
+        (1, 0x0001_0000_0002, Some(7), false, true)
+    );
     assert!(matches!(
         rx.try_recv(),
         Err(tokio::sync::mpsc::error::TryRecvError::Empty)

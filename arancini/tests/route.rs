@@ -153,6 +153,8 @@ fn a_long_path_followed_by_a_withdrawal_reuses_the_output_without_trailing_segme
         peer_addr: update.peer_addr,
         peer_bgp_id: update.peer_bgp_id,
         peer_asn: update.peer_asn,
+        peer_type: update.peer_type,
+        peer_distinguisher: update.peer_distinguisher,
         is_post_policy: update.is_post_policy,
         is_adj_rib_out: update.is_adj_rib_out,
     };
@@ -204,7 +206,7 @@ fn paths_survive_restore_and_withdraw_independently(tc: TestCase) {
     use arancini_lib::state_store::{memory::MemoryStore, store::StateStore};
     use std::collections::HashSet;
     let mut route = common::route(2);
-    let (router, peer) = (route.router_addr, route.peer_addr);
+    let (router, peer) = (route.router_addr, route.peer_key());
     let mut memory = MemoryStore::new();
     let mut ids = HashSet::from([None, Some(0), Some(u32::MAX)]);
     ids.extend(
@@ -227,9 +229,11 @@ fn paths_survive_restore_and_withdraw_independently(tc: TestCase) {
     let metadata = UpdateMetadata {
         time_bmp_header_ns: 0,
         router_socket: SocketAddr::new(router, route.router_port),
-        peer_addr: peer,
+        peer_addr: route.peer_addr,
         peer_bgp_id: route.peer_bgp_id,
         peer_asn: route.peer_asn,
+        peer_type: route.peer_type,
+        peer_distinguisher: route.peer_distinguisher,
         is_post_policy: route.is_post_policy,
         is_adj_rib_out: route.is_adj_rib_out,
     };

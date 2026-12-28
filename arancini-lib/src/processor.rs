@@ -17,10 +17,12 @@ pub async fn peer_up_notification<T: StateStore, S: UpdateSender>(
     _: PeerUpNotification,
 ) -> Result<()> {
     if let Some(state) = state {
+        let peer = metadata.peer_key();
+        let cutoff = chrono::Utc::now();
         {
             let mut state_lock = state.lock().await;
             state_lock
-                .add_peer(&metadata.router_socket.ip(), &metadata.peer_addr)
+                .add_peer(&metadata.router_socket.ip(), &peer)
                 .unwrap();
         }
 
@@ -38,7 +40,9 @@ pub async fn peer_up_notification<T: StateStore, S: UpdateSender>(
         };
         let sleep_time = 300 + random; // 5 minutes +/- 1 minute
         tokio::spawn(async move {
-            if let Err(e) = peer_up_withdraws_handler(spawn_state, tx, metadata, sleep_time).await {
+            if let Err(e) =
+                peer_up_withdraws_handler(spawn_state, tx, metadata, cutoff, sleep_time).await
+            {
                 error!("Error in peer_up_withdraws_handler: {}", e);
             }
         });
@@ -75,15 +79,16 @@ pub async fn peer_down_notification<T: StateStore, S: UpdateSender>(
         {
             // Gather updates and mutate state while locked, but do not await in this scope.
             let mut state_lock = state.lock().await;
+            let peer = metadata.peer_key();
             let updates = state_lock
-                .get_updates_by_peer(&metadata.router_socket.ip(), &metadata.peer_addr)
+                .get_updates_by_peer(&metadata.router_socket.ip(), &peer)
                 .unwrap();
             for prefix in updates {
                 synthetic_updates.push(synthesize_withdraw_update(&prefix, metadata.clone()));
             }
 
             state_lock
-                .remove_peer(&metadata.router_socket.ip(), &metadata.peer_addr)
+                .remove_peer(&metadata.router_socket.ip(), &peer)
                 .unwrap();
         }
 
@@ -174,6 +179,8 @@ mod tests {
             peer_addr: peer,
             peer_bgp_id: Ipv4Addr::new(198, 51, 100, 1),
             peer_asn: 64512,
+            peer_type: 0,
+            peer_distinguisher: 0,
             is_post_policy: false,
             is_adj_rib_out: false,
         }
@@ -188,6 +195,8 @@ mod tests {
             peer_addr: map_to_ipv6(metadata.peer_addr),
             peer_bgp_id: metadata.peer_bgp_id,
             peer_asn: metadata.peer_asn,
+            peer_type: metadata.peer_type,
+            peer_distinguisher: metadata.peer_distinguisher,
             prefix_addr: map_to_ipv6(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 0))),
             prefix_len: 24,
             path_id: None,
@@ -199,7 +208,7 @@ mod tests {
         };
         state
             .store
-            .update(&metadata.router_socket.ip(), &metadata.peer_addr, &update);
+            .update(&metadata.router_socket.ip(), &metadata.peer_key(), &update);
     }
 
     #[tokio::test]

@@ -262,6 +262,8 @@ mod tests {
             peer_addr: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)),
             peer_bgp_id: Ipv4Addr::new(198, 51, 100, 1),
             peer_asn: 64512,
+            peer_type: 0,
+            peer_distinguisher: 0,
             prefix_addr,
             prefix_len: 24,
             path_id: None,

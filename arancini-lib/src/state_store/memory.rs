@@ -5,7 +5,7 @@ use std::net::IpAddr;
 
 use crate::state::TimedPrefix;
 use crate::state_store::store::StateStore;
-use crate::update::{Update, map_to_ipv6};
+use crate::update::{PeerKey, Update, map_to_ipv6};
 
 #[derive(Serialize, Deserialize, Clone)]
 pub struct MemoryStore {
@@ -35,49 +35,73 @@ impl Default for MemoryStore {
 }
 
 impl StateStore for MemoryStore {
-    fn add_peer(&mut self, router_addr: &IpAddr, peer_addr: &IpAddr) {
+    fn add_peer(&mut self, router_addr: &IpAddr, peer: &PeerKey) {
         let router = self._get_router(router_addr);
-        router.add_peer(&map_to_ipv6(*peer_addr));
+        router.add_peer(&peer.normalized());
     }
 
-    fn remove_peer(&mut self, router_addr: &IpAddr, peer_addr: &IpAddr) {
+    fn remove_peer(&mut self, router_addr: &IpAddr, peer: &PeerKey) {
         let router = self._get_router(router_addr);
-        router.remove_peer(&map_to_ipv6(*peer_addr));
+        router.remove_peer(&peer.normalized());
     }
 
-    fn get_peers(&self) -> Vec<(IpAddr, IpAddr)> {
+    fn get_peers(&self) -> Vec<(IpAddr, PeerKey)> {
         let mut peers = Vec::new();
         for (router_addr, router) in &self.routers {
-            for peer_addr in router.peers.keys() {
-                peers.push((*router_addr, *peer_addr));
+            for peer in router.peers.keys() {
+                peers.push((*router_addr, *peer));
             }
         }
         peers
     }
 
-    fn get_updates_by_peer(&self, router_addr: &IpAddr, peer_addr: &IpAddr) -> Vec<TimedPrefix> {
+    fn get_updates_by_peer(&self, router_addr: &IpAddr, peer: &PeerKey) -> Vec<TimedPrefix> {
         self.routers
             .get(&map_to_ipv6(*router_addr))
-            .and_then(|router| router.peers.get(&map_to_ipv6(*peer_addr)))
+            .and_then(|router| router.peers.get(&peer.normalized()))
             .map(|peer| peer.updates.iter().cloned().collect())
             .unwrap_or_default()
     }
 
-    fn update(&mut self, router_addr: &IpAddr, peer_addr: &IpAddr, update: &Update) -> bool {
+    fn remove_stale_updates(
+        &mut self,
+        router_addr: &IpAddr,
+        peer: &PeerKey,
+        cutoff_ms: i64,
+    ) -> Vec<TimedPrefix> {
+        let Some(router) = self.routers.get_mut(&map_to_ipv6(*router_addr)) else {
+            return Vec::new();
+        };
+        let Some(peer) = router.peers.get_mut(&peer.normalized()) else {
+            return Vec::new();
+        };
+        let mut stale = Vec::new();
+        peer.updates.retain(|entry| {
+            if entry.timestamp < cutoff_ms {
+                stale.push(entry.clone());
+                false
+            } else {
+                true
+            }
+        });
+        stale
+    }
+
+    fn update(&mut self, router_addr: &IpAddr, peer: &PeerKey, update: &Update) -> bool {
         let router = self._get_router(router_addr);
-        router.update(&map_to_ipv6(*peer_addr), update)
+        router.update(&peer.normalized(), update)
     }
 }
 
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Peer {
-    pub peer_addr: IpAddr,
+    pub peer: PeerKey,
     pub updates: HashSet<TimedPrefix, RandomState>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Router {
-    peers: HashMap<IpAddr, Peer, RandomState>,
+    peers: HashMap<PeerKey, Peer, RandomState>,
 }
 
 impl Router {
@@ -87,20 +111,20 @@ impl Router {
         }
     }
 
-    fn add_peer(&mut self, peer_addr: &IpAddr) {
-        self.peers.entry(*peer_addr).or_insert_with(|| Peer {
-            peer_addr: *peer_addr,
+    fn add_peer(&mut self, peer: &PeerKey) {
+        self.peers.entry(*peer).or_insert_with(|| Peer {
+            peer: *peer,
             updates: HashSet::with_hasher(RandomState::default()),
         });
     }
 
-    fn remove_peer(&mut self, peer_addr: &IpAddr) {
-        self.peers.remove(peer_addr);
+    fn remove_peer(&mut self, peer: &PeerKey) {
+        self.peers.remove(peer);
     }
 
-    fn update(&mut self, peer_addr: &IpAddr, update: &Update) -> bool {
-        self.add_peer(peer_addr);
-        let peer = self.peers.get_mut(peer_addr).unwrap();
+    fn update(&mut self, peer: &PeerKey, update: &Update) -> bool {
+        self.add_peer(peer);
+        let peer = self.peers.get_mut(peer).unwrap();
 
         let now: i64 = chrono::Utc::now().timestamp_millis();
         let timed_prefix = TimedPrefix {

@@ -1,6 +1,9 @@
-use super::routes::process_peer_down_shard;
+use super::routes::{
+    curate_updates_in_shard, peer_up_withdraws_handler_shard, process_peer_down_shard,
+};
+use super::snapshot::SnapshotCommand;
 use super::*;
-use arancini_lib::update::{UpdateAttributes, UpdateMetadata};
+use arancini_lib::update::{UpdateAttributes, UpdateMetadata, map_to_ipv6};
 use bgpkit_parser::bmp::messages::PeerDownReason;
 use chrono::Utc;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -64,6 +67,8 @@ fn test_metadata(router: IpAddr, peer: IpAddr) -> UpdateMetadata {
         peer_addr: peer,
         peer_bgp_id: Ipv4Addr::new(198, 51, 100, 1),
         peer_asn: 64512,
+        peer_type: 0,
+        peer_distinguisher: 0,
         is_post_policy: false,
         is_adj_rib_out: false,
     }
@@ -74,12 +79,14 @@ fn insert_announced_prefix(shard: &WorkerShardState, metadata: &UpdateMetadata) 
     let update = Update {
         time_received_ns: Utc::now(),
         time_bmp_header_ns: Utc::now(),
-        router_addr: arancini_lib::update::map_to_ipv6(metadata.router_socket.ip()),
+        router_addr: map_to_ipv6(metadata.router_socket.ip()),
         router_port: metadata.router_socket.port(),
-        peer_addr: arancini_lib::update::map_to_ipv6(metadata.peer_addr),
+        peer_addr: map_to_ipv6(metadata.peer_addr),
         peer_bgp_id: metadata.peer_bgp_id,
         peer_asn: metadata.peer_asn,
-        prefix_addr: arancini_lib::update::map_to_ipv6(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 0))),
+        peer_type: metadata.peer_type,
+        peer_distinguisher: metadata.peer_distinguisher,
+        prefix_addr: map_to_ipv6(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 0))),
         prefix_len: 24,
         path_id: None,
         is_post_policy: false,
@@ -90,7 +97,7 @@ fn insert_announced_prefix(shard: &WorkerShardState, metadata: &UpdateMetadata) 
     };
     state
         .store
-        .update(&metadata.router_socket.ip(), &metadata.peer_addr, &update);
+        .update(&metadata.router_socket.ip(), &metadata.peer_key(), &update);
 }
 
 fn build_test_bmp_packet(payload_len: usize) -> Vec<u8> {
@@ -286,4 +293,150 @@ async fn process_peer_down_shard_releases_lock_before_send_await() {
         .expect("process_peer_down_shard task should complete")
         .expect("process_peer_down_shard should succeed");
     assert_eq!(sender.sent_count(), 1);
+}
+
+#[test]
+fn nats_snapshot_restore_preserves_path_ids_and_peers_on_monoio_worker_runtime() {
+    let router = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 50));
+    let shared_peer_ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 50));
+    let mut vrf_a = test_metadata(router, shared_peer_ip);
+    vrf_a.peer_type = 1;
+    vrf_a.peer_distinguisher = 0x0001_0000_0001;
+    let mut vrf_b = test_metadata(router, shared_peer_ip);
+    vrf_b.peer_type = 1;
+    vrf_b.peer_distinguisher = 0x0001_0000_0002;
+
+    let mut source_store = MemoryStore::new();
+    for (meta, path_id) in [
+        (&vrf_a, None),
+        (&vrf_a, Some(0)),
+        (&vrf_a, Some(0x8000_0001)),
+        (&vrf_b, Some(0x8000_0001)),
+    ] {
+        let update = Update {
+            time_received_ns: Utc::now(),
+            time_bmp_header_ns: Utc::now(),
+            router_addr: map_to_ipv6(router),
+            router_port: 4000,
+            peer_addr: map_to_ipv6(meta.peer_addr),
+            peer_bgp_id: meta.peer_bgp_id,
+            peer_asn: meta.peer_asn,
+            peer_type: meta.peer_type,
+            peer_distinguisher: meta.peer_distinguisher,
+            prefix_addr: map_to_ipv6(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 0))),
+            prefix_len: 24,
+            path_id,
+            is_post_policy: false,
+            is_adj_rib_out: false,
+            announced: true,
+            synthetic: false,
+            attrs: Arc::new(UpdateAttributes::default()),
+        };
+        assert!(source_store.update(&router, &meta.peer_key(), &update));
+    }
+    let encoded = postcard::to_allocvec(&source_store).expect("snapshot should serialize");
+
+    let (bridge, rx) = SnapshotBridge::bounded(4);
+    let shard = Arc::new(Mutex::new(State::new(MemoryStore::new())));
+    let mut runtime = RuntimeBuilder::<FusionDriver>::new()
+        .enable_timer()
+        .build()
+        .expect("monoio worker runtime should build");
+    runtime.block_on(async {
+        let sidecar = monoio::spawn(async move {
+            let command = rx
+                .recv()
+                .await
+                .expect("sidecar should receive restore command");
+            match command {
+                SnapshotCommand::Restore { worker_id, reply } => {
+                    assert_eq!(worker_id, 0);
+                    reply
+                        .send(Ok(Some(encoded)))
+                        .expect("reply receiver should still be waiting");
+                }
+                SnapshotCommand::Persist { .. } => panic!("unexpected persist command"),
+            }
+        });
+        load_worker_shard_snapshot_nats(&shard, 0, &bridge).await;
+        sidecar.await;
+    });
+
+    let state = lock_worker_shard(&shard).expect("worker shard lock should be available");
+    let vrf_a_routes = state.store.get_updates_by_peer(&router, &vrf_a.peer_key());
+    let vrf_b_routes = state.store.get_updates_by_peer(&router, &vrf_b.peer_key());
+    let mut vrf_a_ids: Vec<Option<u32>> = vrf_a_routes.iter().map(|p| p.path_id).collect();
+    vrf_a_ids.sort();
+    assert_eq!(vrf_a_ids, vec![None, Some(0), Some(0x8000_0001)]);
+    assert_eq!(vrf_b_routes.len(), 1);
+    assert_eq!(vrf_b_routes[0].path_id, Some(0x8000_0001));
+}
+
+#[test]
+fn peer_up_withdraw_handler_shard_preserves_refreshed_add_path_route_while_send_blocks() {
+    let router = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 60));
+    let peer = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 60));
+    let metadata = test_metadata(router, peer);
+    let shard = Arc::new(Mutex::new(State::new(MemoryStore::new())));
+    let stale_update = Update {
+        time_received_ns: Utc::now(),
+        time_bmp_header_ns: Utc::now(),
+        router_addr: map_to_ipv6(router),
+        router_port: 4000,
+        peer_addr: map_to_ipv6(peer),
+        peer_bgp_id: metadata.peer_bgp_id,
+        peer_asn: metadata.peer_asn,
+        peer_type: metadata.peer_type,
+        peer_distinguisher: metadata.peer_distinguisher,
+        prefix_addr: map_to_ipv6(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 60))),
+        prefix_len: 24,
+        path_id: Some(7),
+        is_post_policy: false,
+        is_adj_rib_out: false,
+        announced: true,
+        synthetic: false,
+        attrs: Arc::new(UpdateAttributes::default()),
+    };
+    assert_eq!(
+        curate_updates_in_shard(&shard, vec![stale_update.clone()])
+            .unwrap()
+            .len(),
+        1
+    );
+    std::thread::sleep(Duration::from_millis(5));
+    let cutoff = Utc::now();
+
+    let sender = BlockingSender::default();
+    let mut runtime = RuntimeBuilder::<FusionDriver>::new()
+        .enable_timer()
+        .build()
+        .expect("monoio worker runtime should build");
+    runtime.block_on(async {
+        let task = monoio::spawn(peer_up_withdraws_handler_shard(
+            shard.clone(),
+            sender.clone(),
+            0,
+            metadata.clone(),
+            cutoff,
+            0,
+        ));
+        sender.wait_for_send_start().await;
+
+        let reannounced = curate_updates_in_shard(&shard, vec![stale_update.clone()])
+            .expect("reannouncement should curate cleanly");
+        assert_eq!(reannounced.len(), 1);
+        assert_eq!(reannounced[0].path_id, Some(7));
+
+        sender.release_one_send();
+        task.await
+            .expect("peer_up_withdraws_handler_shard should succeed");
+    });
+
+    assert_eq!(sender.sent_count(), 1);
+    let state = lock_worker_shard(&shard).expect("worker shard lock should be available");
+    let tracked = state
+        .store
+        .get_updates_by_peer(&router, &metadata.peer_key());
+    assert_eq!(tracked.len(), 1);
+    assert_eq!(tracked[0].path_id, Some(7));
 }

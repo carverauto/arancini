@@ -126,9 +126,9 @@ length greater than 32 stays IPv6.
 Read `pathId` only when `hasPathId` is set. Zero is a valid identifier.
 Keep a `RouteSession` for each BMP connection and pass it to
 `process_bmp_message`. It remembers the ADD-PATH families negotiated by
-both OPENs for each direction. Without a Peer Up, a collector can retry
-invalid ordinary routes with ADD-PATH framing, but ambiguous valid bytes
-need the OPENs. Send a Peer Up before routing updates on a new session.
+both OPENs for each direction. Without a Peer Up, routes are decoded as
+ordinary prefixes without ADD-PATH. Send a Peer Up before routing updates
+on a new session.
 
 Route snapshots now use the `v2` namespace for local files and NATS
 objects. A fresh table is built from the incoming routes. Older snapshots

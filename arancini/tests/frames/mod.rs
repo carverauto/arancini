@@ -2,8 +2,19 @@
 use bytes::Bytes;
 
 pub fn frame(kind: u8, flags: u8, body: &[u8]) -> Bytes {
-    let mut bytes = vec![3, 0, 0, 0, 0, kind, 0, flags];
-    bytes.extend_from_slice(&[0; 20]);
+    frame_for_peer(kind, 0, 0, flags, body)
+}
+
+pub fn frame_for_peer(
+    kind: u8,
+    peer_type: u8,
+    distinguisher: u64,
+    flags: u8,
+    body: &[u8],
+) -> Bytes {
+    let mut bytes = vec![3, 0, 0, 0, 0, kind, peer_type, flags];
+    bytes.extend_from_slice(&distinguisher.to_be_bytes());
+    bytes.extend_from_slice(&[0; 12]);
     bytes.extend_from_slice(&[192, 0, 2, 1]);
     bytes.extend_from_slice(&64512_u32.to_be_bytes());
     bytes.extend_from_slice(&[192, 0, 2, 2]);
@@ -34,11 +45,21 @@ fn open(afi: u8, mode: u8, id: u8) -> Vec<u8> {
 }
 
 pub fn peer_up(afi: u8, send: u8, receive: u8) -> Bytes {
+    peer_up_for_peer(0, 0, afi, send, receive)
+}
+
+pub fn peer_up_for_peer(
+    peer_type: u8,
+    distinguisher: u64,
+    afi: u8,
+    send: u8,
+    receive: u8,
+) -> Bytes {
     let mut data = vec![0; 12];
     data.extend_from_slice(&[192, 0, 2, 3, 0, 179, 0, 179]);
     data.extend_from_slice(&open(afi, send, 3));
     data.extend_from_slice(&open(afi, receive, 2));
-    frame(3, 0, &data)
+    frame_for_peer(3, peer_type, distinguisher, 0, &data)
 }
 
 pub fn ipv4(path: Option<u32>) -> Vec<u8> {
@@ -67,6 +88,17 @@ pub fn ipv6(path: Option<u32>, withdraw: bool) -> Vec<u8> {
 }
 
 pub fn update(flags: u8, v4: &[u8], mp: &[u8], withdraw: bool) -> Bytes {
+    update_for_peer(0, 0, flags, v4, mp, withdraw)
+}
+
+pub fn update_for_peer(
+    peer_type: u8,
+    distinguisher: u64,
+    flags: u8,
+    v4: &[u8],
+    mp: &[u8],
+    withdraw: bool,
+) -> Bytes {
     let (removed, added) = if withdraw {
         (v4, &[][..])
     } else {
@@ -77,5 +109,5 @@ pub fn update(flags: u8, v4: &[u8], mp: &[u8], withdraw: bool) -> Bytes {
     data.extend_from_slice(&(mp.len() as u16).to_be_bytes());
     data.extend_from_slice(mp);
     data.extend_from_slice(added);
-    frame(0, flags, &bgp(2, &data))
+    frame_for_peer(0, peer_type, distinguisher, flags, &bgp(2, &data))
 }

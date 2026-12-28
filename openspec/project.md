@@ -7,7 +7,7 @@ Primary goals:
 - Accept BMP streams from routers (default `0.0.0.0:4000`)
 - Decode BMP/BGP updates and normalize attributes
 - Optionally curate stream state (deduplication + synthetic withdraw generation)
-- Publish updates to Kafka-compatible brokers (Kafka/Redpanda)
+- Publish updates to NATS JetStream
 - Expose Prometheus metrics (default `0.0.0.0:8080`)
 
 This repository contains:
@@ -16,10 +16,10 @@ This repository contains:
 
 ## Tech Stack
 - Language: Rust (`edition = "2021"`)
-- Runtime: Tokio async runtime
+- Runtime: Monoio workers and a Tokio sidecar
 - CLI/config: `clap` + `clap-verbosity-flag`
 - Parsing: `bgpkit-parser` (BMP/BGP decode)
-- Streaming: `rdkafka` (Kafka/Redpanda producer)
+- Streaming: `async-nats` (JetStream publisher)
 - Serialization:
   - State snapshots: `postcard`
   - Update payload schema: Cap'n Proto (`arancini/schemas/update.capnp`)
@@ -36,7 +36,7 @@ This repository contains:
 
 ### Code Style
 - Use idiomatic Rust module boundaries (`mod ...`) with focused files by concern (`config`, `bmp`, `producer`, `state`, `serializer`).
-- Prefer explicit typed config structs (`AppConfig`, `BMPConfig`, `KafkaConfig`, `CurationConfig`) over unstructured maps.
+- Prefer explicit typed config structs (`AppConfig`, `BMPConfig`, `NatsConfig`, `CurationConfig`) over unstructured maps.
 - Naming:
   - `snake_case` for functions/modules/fields
   - `PascalCase` for types/traits/enums
@@ -47,21 +47,14 @@ This repository contains:
 - Logging/metrics are first-class: meaningful `debug`/`trace` statements around message handling, state updates, and producer delivery.
 
 ### Architecture Patterns
-- Pipeline shape:
-  1. TCP BMP listener accepts router sessions
-  2. BMP messages are parsed and converted into `Update` records
-  3. Optional stateful curation deduplicates and synthesizes withdraws
-  4. Kafka producer batches and emits serialized updates
-- Concurrency model:
-  - Tokio tasks per connection and per subsystem
-  - MPSC channel between parser side and producer side
-  - Graceful lifecycle via `tokio-graceful::Shutdown`
+- For the worker pipeline, concurrency model and JetStream handoff, see the
+  [shared-nothing design](changes/refactor-arancini-shared-nothing/design.md#data-flow).
 - State model:
-  - `StateStore` trait abstraction in `risotto-lib`
+  - `StateStore` trait abstraction in `arancini-lib`
   - Default in-memory implementation: `MemoryStore`
   - Workers persist state with postcard. See [snapshot compatibility](../README.md#route-update-format) before upgrading.
 - Serialization model:
-  - Internal update representation in Rust structs (`risotto-lib::update::Update`)
+  - Internal update representation in Rust structs (`arancini_lib::update::Update`)
   - Wire payloads encoded with Cap'n Proto schema from `arancini/schemas/update.capnp`
 
 ### Testing Strategy
@@ -97,10 +90,10 @@ This repository contains:
 - Operational defaults are significant:
   - BMP listener default: `0.0.0.0:4000`
   - Metrics endpoint default: `0.0.0.0:8080`
-  - Default topic: `risotto-updates`
+  - See the [route update format](../README.md#route-update-format) for the default JetStream subject.
 
 ## External Dependencies
-- Kafka-compatible broker for production usage (`Kafka` or `Redpanda`)
+- NATS server with JetStream enabled for production publishing
 - Router BMP sources (e.g., GoBGP, BIRD, vendor routers)
 - Prometheus scraper for `/metrics` endpoint
 - Optional downstream consumers (integration setup uses ClickHouse Kafka engine)

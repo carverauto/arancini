@@ -24,7 +24,7 @@ for optional attribute handling, ADD-PATH negotiation and snapshot compatibility
 - JetStream subject options:
   - All updates: `arancini.updates.>`
   - Single router: `arancini.updates.<router_ip>.>`
-  - Single router+peer: `arancini.updates.<router_ip>.<peer_asn>.>`
+  - All peers with the same ASN on one router: `arancini.updates.<router_ip>.<peer_asn>.>`
   - AFI/SAFI-specific: `arancini.updates.*.*.<afi_safi>`
 
 ## Consumer Acknowledgement

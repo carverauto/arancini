@@ -41,7 +41,7 @@ Arancini maintains a high-fidelity representation of connected routers and their
 
 - **Duplicate Suppression:** Suppresses redundant prefix announcements caused by BMP session resets or router restarts.
 - **Synthetic Withdraws:** Automatically generates withdraw messages when a Peer Down notification is received, even if the router fails to send them.
-- **Stateless Mode:** For pure telemetry ingestion without curation, Arancini can be configured to forward all updates as-is, bypassing the state store.
+- **Curation disabled:** `--curation-disable` bypasses duplicate suppression and synthetic withdrawals. [Route decoding](#route-update-format) still uses the connection's negotiated capabilities.
 
 ## Architecture: Arancini vs. Risotto
 
@@ -121,16 +121,18 @@ Each NATS message carries one unpacked, stream-framed
 Router, peer, prefix and next-hop addresses use 16 bytes, with IPv4 mapped
 to IPv6. A missing next hop has a null data pointer. An explicit `::` has
 16 zero bytes. An IPv6 network with a mapped-looking address and a prefix
-length greater than 32 stays IPv6.
+length greater than 32 stays IPv6. The collector clears bits beyond the
+prefix length before matching or encoding a route.
 
 Read `pathId` only when `hasPathId` is set. Zero is a valid identifier.
 Keep a `RouteSession` for each BMP connection and pass it to
 `process_bmp_message`. For BMP v3, it remembers the ADD-PATH families negotiated by
 both OPENs for each direction. Without a Peer Up, routes are decoded as
 ordinary prefixes without ADD-PATH. Send a Peer Up before routing updates
-on a new session. A collector that parses its own Peer Up messages calls
-`RouteSession::observe` with the decoded message before passing routing
-updates to `RouteSession::decode`.
+on a new session. If your collector decodes peer lifecycle messages itself,
+pass Peer Up (including both OPENs), Peer Down and Termination to
+`RouteSession::observe` in arrival order. Use `RouteSession::decode` for
+Route Monitoring frames.
 
 Use `peerType` and `peerDistinguisher` with the peer address, ASN and
 BGP ID when matching announcements to withdrawals. Two routing instances

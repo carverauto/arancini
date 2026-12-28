@@ -138,8 +138,8 @@ fn family_specific_add_path_survives_mixed_updates(tc: TestCase) {
 
 #[tokio::test]
 async fn non_zero_trailing_prefix_bits_canonicalize_across_all_carriers_and_snapshots() {
-    let v4_dirty = [0, 0, 0, 7, 20, 10, 0, 15];
-    let v4_clean = [0, 0, 0, 7, 20, 10, 0, 0];
+    let v4_dirty = [0, 0, 0, 7, 28, 203, 0, 113, 31];
+    let v4_clean = [0, 0, 0, 7, 28, 203, 0, 113, 16];
     let v6_dirty = [0, 0, 0, 7, 44, 0x20, 0x01, 0x0d, 0xb8, 0x00, 0x0f];
     let v6_clean = [0, 0, 0, 7, 44, 0x20, 0x01, 0x0d, 0xb8, 0x00, 0x00];
     let v6_nh = [0x20, 1, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
@@ -163,12 +163,12 @@ async fn non_zero_trailing_prefix_bits_canonicalize_across_all_carriers_and_snap
         ],
     )
     .await;
-    let expected_v4: std::net::IpAddr = "::ffff:10.0.0.0".parse().unwrap();
+    let expected_v4: std::net::IpAddr = "::ffff:203.0.113.16".parse().unwrap();
     for announced in [true, false, true, false, true, false] {
         let r = rx.try_recv().unwrap();
         assert_eq!(
             (r.prefix_addr, r.prefix_len, r.path_id, r.announced),
-            (expected_v4, 20, Some(7), announced)
+            (expected_v4, 28, Some(7), announced)
         );
     }
     assert!(rx.try_recv().is_err());
@@ -219,9 +219,9 @@ async fn non_zero_trailing_prefix_bits_canonicalize_across_all_carriers_and_snap
 
 #[tokio::test]
 async fn overlapping_announcement_and_withdrawal_keeps_matching_path_and_withdraws_distinct_id() {
-    let id7_dirty = [0, 0, 0, 7, 20, 10, 0, 15];
-    let id7_clean = [0, 0, 0, 7, 20, 10, 0, 0];
-    let id8_clean = [0, 0, 0, 8, 20, 10, 0, 0];
+    let id7_dirty = [0, 0, 0, 7, 28, 203, 0, 113, 31];
+    let id7_clean = [0, 0, 0, 7, 28, 203, 0, 113, 16];
+    let id8_clean = [0, 0, 0, 8, 28, 203, 0, 113, 16];
     let mut session = RouteSession::default();
     let state = new_state(MemoryStore::new());
     let (tx, mut rx) = tokio::sync::mpsc::channel(16);
@@ -238,7 +238,7 @@ async fn overlapping_announcement_and_withdrawal_keeps_matching_path_and_withdra
         ],
     )
     .await;
-    let expected: std::net::IpAddr = "::ffff:10.0.0.0".parse().unwrap();
+    let expected: std::net::IpAddr = "::ffff:203.0.113.16".parse().unwrap();
     for (id, announced, synthetic) in [
         (8, true, false),
         (7, true, false),
@@ -254,7 +254,7 @@ async fn overlapping_announcement_and_withdrawal_keeps_matching_path_and_withdra
                 r.announced,
                 r.synthetic
             ),
-            (expected, 20, Some(id), announced, synthetic)
+            (expected, 28, Some(id), announced, synthetic)
         );
     }
     assert!(rx.try_recv().is_err());

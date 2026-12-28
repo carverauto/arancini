@@ -187,7 +187,7 @@ async fn test_peer_down_notification_preserves_bmp_header_timestamp() {
         let route_body = RouteMonitoring {
             bgp_message: BgpMessage::Update(BgpUpdateMessage {
                 announced_prefixes: vec![NetworkPrefix {
-                    prefix: "10.0.1.0/24".parse().unwrap(),
+                    prefix: "203.0.113.0/24".parse().unwrap(),
                     path_id: Some(0),
                 }],
                 withdrawn_prefixes: vec![],

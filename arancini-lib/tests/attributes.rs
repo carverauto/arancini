@@ -150,9 +150,9 @@ fn decode_updates_rejects_malformed_mp_reach_next_hop() {
 
 #[test]
 fn decode_updates_ignores_overlapping_withdrawals_across_carriers() {
-    let v4_id7_dirty = [0, 0, 0, 7, 20, 10, 0, 15];
-    let v4_id7_clean = [0, 0, 0, 7, 20, 10, 0, 0];
-    let v4_id8_clean = [0, 0, 0, 8, 20, 10, 0, 0];
+    let v4_id7_dirty = [0, 0, 0, 7, 28, 203, 0, 113, 31];
+    let v4_id7_clean = [0, 0, 0, 7, 28, 203, 0, 113, 16];
+    let v4_id8_clean = [0, 0, 0, 8, 28, 203, 0, 113, 16];
 
     let classic = decode_raw_update(
         &[v4_id7_clean, v4_id8_clean].concat(),
@@ -169,8 +169,8 @@ fn decode_updates_ignores_overlapping_withdrawals_across_carriers() {
             .map(|u| (u.prefix_addr, u.prefix_len, u.path_id, u.announced))
             .collect::<Vec<_>>(),
         vec![
-            ("::ffff:10.0.0.0".parse().unwrap(), 20, Some(7), true),
-            ("::ffff:10.0.0.0".parse().unwrap(), 20, Some(8), false),
+            ("::ffff:203.0.113.16".parse().unwrap(), 28, Some(7), true),
+            ("::ffff:203.0.113.16".parse().unwrap(), 28, Some(8), false),
         ]
     );
 

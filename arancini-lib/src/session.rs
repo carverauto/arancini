@@ -126,6 +126,8 @@ fn check_nlri(attrs: &Attributes) -> Result<()> {
     for warning in attrs.validation_warnings() {
         match warning {
             BgpValidationWarning::MalformedNlri { .. }
+            | BgpValidationWarning::InvalidMpReachNextHop { .. }
+            | BgpValidationWarning::VpnNextHopNonZeroRd { .. }
             | BgpValidationWarning::OptionalAttributeError {
                 attr_type: AttrType::MP_REACHABLE_NLRI | AttrType::MP_UNREACHABLE_NLRI,
                 ..

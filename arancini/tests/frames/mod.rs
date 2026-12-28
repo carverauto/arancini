@@ -87,6 +87,29 @@ pub fn ipv6(path: Option<u32>, withdraw: bool) -> Vec<u8> {
     attr
 }
 
+pub fn mp_reach(afi: u16, safi: u8, next_hop: &[u8], nlri: &[u8]) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(&afi.to_be_bytes());
+    body.push(safi);
+    body.push(next_hop.len() as u8);
+    body.extend_from_slice(next_hop);
+    body.push(0);
+    body.extend_from_slice(nlri);
+    let mut attr = vec![0x80, 14, body.len() as u8];
+    attr.extend_from_slice(&body);
+    attr
+}
+
+pub fn mp_unreach(afi: u16, safi: u8, nlri: &[u8]) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(&afi.to_be_bytes());
+    body.push(safi);
+    body.extend_from_slice(nlri);
+    let mut attr = vec![0x80, 15, body.len() as u8];
+    attr.extend_from_slice(&body);
+    attr
+}
+
 pub fn update(flags: u8, v4: &[u8], mp: &[u8], withdraw: bool) -> Bytes {
     update_for_peer(0, 0, flags, v4, mp, withdraw)
 }

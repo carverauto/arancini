@@ -281,7 +281,7 @@ pub fn decode_updates(message: RouteMonitoring, metadata: UpdateMetadata) -> Opt
             attrs.mp_unreach_safi = safi.filter(|_| !announced);
         }
         updates.extend(prefixes.iter().map(|prefix| Update {
-            prefix_addr: map_to_ipv6(prefix.prefix.addr()),
+            prefix_addr: map_to_ipv6(prefix.prefix.network()),
             prefix_len: prefix.prefix.prefix_len(),
             path_id: prefix.path_id,
             announced,

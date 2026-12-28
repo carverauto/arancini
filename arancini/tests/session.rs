@@ -17,6 +17,24 @@ fn routes(session: &mut RouteSession, mut frame: Bytes) -> Vec<Update> {
     decode_updates(body, metadata).unwrap()
 }
 
+#[test]
+fn externally_decoded_peer_events_control_negotiation() {
+    let mut session = RouteSession::default();
+    let up = bgpkit_parser::parse_bmp_msg(&mut peer_up(1, 1, 2)).unwrap();
+    session.observe(&up);
+    let path_id = 0x1800_0001;
+    let msg = update(0, &ipv4(Some(path_id)), &[], false);
+    let active = routes(&mut session, msg);
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].path_id, Some(path_id));
+
+    let down = bgpkit_parser::parse_bmp_msg(&mut frame(2, 0, &[4])).unwrap();
+    session.observe(&down);
+    let plain = routes(&mut session, update(0, &ipv4(None), &[], false));
+    assert_eq!(plain.len(), 1);
+    assert_eq!(plain[0].path_id, None);
+}
+
 fn session(family: u8) -> RouteSession {
     let mut session = RouteSession::default();
     // The router can receive and its monitored peer can send in this family.

@@ -28,6 +28,8 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 fn optional_attributes_round_trip_independently(tc: TestCase) {
     let mut update = common::route(0);
     update.path_id = tc.draw(gs::optional(gs::integers()));
+    update.peer_type = tc.draw(gs::integers());
+    update.peer_distinguisher = tc.draw(gs::integers());
     let attrs = Arc::make_mut(&mut update.attrs);
     let next_hop = tc.draw(gs::optional(gs::sampled_from(&[
         (
@@ -57,6 +59,8 @@ fn optional_attributes_round_trip_independently(tc: TestCase) {
     assert!(bytes.is_empty());
     let u = message.get_root::<update_capnp::update::Reader>().unwrap();
     assert_eq!(u.get_has_path_id().then(|| u.get_path_id()), update.path_id);
+    assert_eq!(u.get_peer_type(), update.peer_type);
+    assert_eq!(u.get_peer_distinguisher(), update.peer_distinguisher);
     let a = &update.attrs;
     assert_eq!(u.get_time_bmp_header_ns(), 0);
     assert_eq!(u.get_time_received_ns(), 1_700_000_000_000_000_123);

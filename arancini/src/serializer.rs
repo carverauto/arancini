@@ -35,6 +35,8 @@ pub fn serialize_update_into(update: &Update, output: &mut Vec<u8>) {
         u.set_peer_addr(&peer_addr);
         u.set_peer_bgp_id(update.peer_bgp_id.into());
         u.set_peer_asn(update.peer_asn);
+        u.set_peer_type(update.peer_type);
+        u.set_peer_distinguisher(update.peer_distinguisher);
         u.set_prefix_addr(&prefix_addr);
         u.set_prefix_len(update.prefix_len);
         if let Some(id) = update.path_id {

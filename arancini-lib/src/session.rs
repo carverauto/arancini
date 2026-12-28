@@ -36,7 +36,11 @@ pub struct RouteSession {
 }
 
 impl RouteSession {
-    fn observe(&mut self, message: &BmpMessage) {
+    /// Apply a peer lifecycle message decoded outside this session.
+    /// Collectors with their own Peer Up parser must pass both OPENs here
+    /// before calling [`Self::decode`] for route monitoring. The default
+    /// decoder already observes every peer event it handles.
+    pub fn observe(&mut self, message: &BmpMessage) {
         if matches!(message.message_body, BmpMessageBody::TerminationMessage(_)) {
             self.peers.clear();
             return;

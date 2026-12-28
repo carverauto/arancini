@@ -128,7 +128,13 @@ Keep a `RouteSession` for each BMP connection and pass it to
 `process_bmp_message`. For BMP v3, it remembers the ADD-PATH families negotiated by
 both OPENs for each direction. Without a Peer Up, routes are decoded as
 ordinary prefixes without ADD-PATH. Send a Peer Up before routing updates
-on a new session.
+on a new session. A collector that parses its own Peer Up messages calls
+`RouteSession::observe` with the decoded message before passing routing
+updates to `RouteSession::decode`.
+
+Use `peerType` and `peerDistinguisher` with the peer address, ASN and
+BGP ID when matching announcements to withdrawals. Two routing instances
+on one router can reuse a peer address, prefix and path identifier.
 
 Curation tracks the address family and optional path identifier for each
 route and preserves both in snapshots and synthetic withdrawals. Each

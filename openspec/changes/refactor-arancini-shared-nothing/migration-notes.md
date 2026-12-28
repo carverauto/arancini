@@ -4,8 +4,8 @@
 These notes cover downstream systems that currently consume Risotto Kafka topic payloads and will move to Arancini JetStream subjects.
 
 ## Payload Compatibility
-- Cap'n Proto `Update` payload format is unchanged.
-- Existing payload decoders can be reused without schema changes.
+Before reusing a decoder, check the [route update format](../../../README.md#route-update-format)
+for optional attribute handling and reader compatibility.
 
 ## Routing Model Change
 - Legacy routing:

@@ -97,41 +97,24 @@ pub fn decode_updates(message: RouteMonitoring, metadata: UpdateMetadata) -> Opt
         _ => return None,
     };
 
-    // Collect all prefixes with their announcement status in one go
-    let prefixes_to_update: Vec<_> = bgp_update
-        .announced_prefixes
-        .into_iter()
-        .map(|p| (p, true))
-        .chain(
-            bgp_update
-                .withdrawn_prefixes
-                .into_iter()
-                .map(|p| (p, false)),
-        )
-        .chain(
-            bgp_update
-                .attributes
-                .get_reachable_nlri()
-                .map(|nlri| nlri.prefixes.iter().map(|&p| (p, true)))
-                .into_iter()
-                .flatten(),
-        )
-        .chain(
-            bgp_update
-                .attributes
-                .get_unreachable_nlri()
-                .map(|nlri| nlri.prefixes.iter().map(|&p| (p, false)))
-                .into_iter()
-                .flatten(),
-        )
-        .collect();
-
-    if prefixes_to_update.is_empty() {
+    let attributes = &bgp_update.attributes;
+    let reach = attributes.get_reachable_nlri();
+    let unreach = attributes.get_unreachable_nlri();
+    let mp_announced = reach.map_or(&[][..], |nlri| nlri.prefixes.as_slice());
+    let mp_withdrawn = unreach.map_or(&[][..], |nlri| nlri.prefixes.as_slice());
+    let count = bgp_update.announced_prefixes.len()
+        + bgp_update.withdrawn_prefixes.len()
+        + mp_announced.len()
+        + mp_withdrawn.len();
+    if count == 0 {
         return None;
     }
 
-    // Extract all attributes once
-    let attributes = &bgp_update.attributes;
+    // NEXT_HOP and MP_REACH describe different sets of announced prefixes.
+    let next_hop = attributes.next_hop().map(map_to_ipv6);
+    let mp_hop = reach
+        .and_then(|nlri| nlri.next_hop)
+        .map(|hop| map_to_ipv6(hop.addr()));
     let communities: Vec<MetaCommunity> = attributes.iter_communities().collect();
 
     let time_bmp_header_ns = bmp_header_timestamp(metadata.time_bmp_header_ns);
@@ -139,7 +122,7 @@ pub fn decode_updates(message: RouteMonitoring, metadata: UpdateMetadata) -> Opt
     let shared_attrs = Arc::new(UpdateAttributes {
         origin: attributes.origin().to_string(),
         as_path: new_path(attributes.effective_as_path()),
-        next_hop: attributes.next_hop().map(map_to_ipv6),
+        next_hop: None,
         multi_exit_discriminator: attributes.multi_exit_discriminator(),
         local_preference: attributes.local_preference(),
         only_to_customer: attributes.only_to_customer().map(|asn| asn.to_u32()),
@@ -151,28 +134,22 @@ pub fn decode_updates(message: RouteMonitoring, metadata: UpdateMetadata) -> Opt
         large_communities: extract_large_communities(&communities),
         originator_id: attributes.origin_id().map(u32::from),
         cluster_list: attributes.clusters().map_or_else(Vec::new, |c| c.to_vec()),
-        mp_reach_afi: attributes
-            .get_reachable_nlri()
-            .map(|nlri| u16::from(nlri.afi)),
-        mp_reach_safi: attributes.get_reachable_nlri().map(|nlri| match nlri.safi {
+        mp_reach_afi: reach.map(|nlri| u16::from(nlri.afi)),
+        mp_reach_safi: reach.map(|nlri| match nlri.safi {
             bgpkit_parser::models::Safi::Unicast => 1u8,
             bgpkit_parser::models::Safi::Multicast => 2u8,
             _ => 0u8,
         }),
-        mp_unreach_afi: attributes
-            .get_unreachable_nlri()
-            .map(|nlri| u16::from(nlri.afi)),
-        mp_unreach_safi: attributes
-            .get_unreachable_nlri()
-            .map(|nlri| match nlri.safi {
-                bgpkit_parser::models::Safi::Unicast => 1u8,
-                bgpkit_parser::models::Safi::Multicast => 2u8,
-                _ => 0u8,
-            }),
+        mp_unreach_afi: unreach.map(|nlri| u16::from(nlri.afi)),
+        mp_unreach_safi: unreach.map(|nlri| match nlri.safi {
+            bgpkit_parser::models::Safi::Unicast => 1u8,
+            bgpkit_parser::models::Safi::Multicast => 2u8,
+            _ => 0u8,
+        }),
     });
 
     // Create base update template to avoid repetition
-    let base_update = Update {
+    let mut base_update = Update {
         time_received_ns: Utc::now(),
         time_bmp_header_ns,
         router_addr: map_to_ipv6(metadata.router_socket.ip()),
@@ -191,16 +168,28 @@ pub fn decode_updates(message: RouteMonitoring, metadata: UpdateMetadata) -> Opt
         announced: false,
     };
 
-    // Generate updates for each prefix
-    let updates = prefixes_to_update
-        .into_iter()
-        .map(|(prefix, announced)| Update {
+    // Share one attribute set per group. Only mixed updates with distinct
+    // next hops need a copy, and withdrawals never inherit a next hop.
+    let mut updates = Vec::with_capacity(count);
+    for (prefixes, announced, hop) in [
+        (bgp_update.announced_prefixes.as_slice(), true, next_hop),
+        (bgp_update.withdrawn_prefixes.as_slice(), false, None),
+        (mp_announced, true, mp_hop),
+        (mp_withdrawn, false, None),
+    ] {
+        if prefixes.is_empty() {
+            continue;
+        }
+        if base_update.attrs.next_hop != hop {
+            Arc::make_mut(&mut base_update.attrs).next_hop = hop;
+        }
+        updates.extend(prefixes.iter().map(|prefix| Update {
             prefix_addr: map_to_ipv6(prefix.prefix.addr()),
             prefix_len: prefix.prefix.prefix_len(),
             announced,
             ..base_update.clone()
-        })
-        .collect();
+        }));
+    }
 
     Some(updates)
 }

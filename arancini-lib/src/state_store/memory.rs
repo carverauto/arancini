@@ -5,7 +5,7 @@ use std::net::IpAddr;
 
 use crate::state::TimedPrefix;
 use crate::state_store::store::StateStore;
-use crate::update::Update;
+use crate::update::{Update, map_to_ipv6};
 
 #[derive(Serialize, Deserialize, Clone)]
 pub struct MemoryStore {
@@ -20,7 +20,11 @@ impl MemoryStore {
     }
 
     fn _get_router(&mut self, router_addr: &IpAddr) -> &mut Router {
-        self.routers.entry(*router_addr).or_insert(Router::new())
+        // Route updates use mapped IPv4 addresses, while BMP peer events
+        // can carry native IPv4 addresses for the same router and peer.
+        self.routers
+            .entry(map_to_ipv6(*router_addr))
+            .or_insert_with(Router::new)
     }
 }
 
@@ -33,12 +37,12 @@ impl Default for MemoryStore {
 impl StateStore for MemoryStore {
     fn add_peer(&mut self, router_addr: &IpAddr, peer_addr: &IpAddr) {
         let router = self._get_router(router_addr);
-        router.add_peer(peer_addr);
+        router.add_peer(&map_to_ipv6(*peer_addr));
     }
 
     fn remove_peer(&mut self, router_addr: &IpAddr, peer_addr: &IpAddr) {
         let router = self._get_router(router_addr);
-        router.remove_peer(peer_addr);
+        router.remove_peer(&map_to_ipv6(*peer_addr));
     }
 
     fn get_peers(&self) -> Vec<(IpAddr, IpAddr)> {
@@ -52,19 +56,16 @@ impl StateStore for MemoryStore {
     }
 
     fn get_updates_by_peer(&self, router_addr: &IpAddr, peer_addr: &IpAddr) -> Vec<TimedPrefix> {
-        let router_binding = Router::new();
-        let router = self.routers.get(router_addr).unwrap_or(&router_binding);
-        let peer = match router.peers.get(peer_addr) {
-            Some(peer) => peer,
-            None => return Vec::new(),
-        };
-
-        peer.updates.iter().cloned().collect()
+        self.routers
+            .get(&map_to_ipv6(*router_addr))
+            .and_then(|router| router.peers.get(&map_to_ipv6(*peer_addr)))
+            .map(|peer| peer.updates.iter().cloned().collect())
+            .unwrap_or_default()
     }
 
     fn update(&mut self, router_addr: &IpAddr, peer_addr: &IpAddr, update: &Update) -> bool {
         let router = self._get_router(router_addr);
-        router.update(peer_addr, update)
+        router.update(&map_to_ipv6(*peer_addr), update)
     }
 }
 

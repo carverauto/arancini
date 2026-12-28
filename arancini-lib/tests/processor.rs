@@ -152,9 +152,12 @@ async fn test_peer_down_notification() {
 
 #[tokio::test]
 async fn test_peer_down_notification_preserves_bmp_header_timestamp() {
-    for (time_bmp_header_ms, expected) in [
-        (0, DateTime::UNIX_EPOCH),
+    for (router, peer, time_bmp_header_ms, expected) in [
+        ("192.0.2.1:179", "192.0.2.2", 0, DateTime::UNIX_EPOCH),
+        ("[2001:db8::1]:179", "2001:db8::2", 0, DateTime::UNIX_EPOCH),
         (
+            "[2001:db8::1]:179",
+            "2001:db8::2",
             1_700_000_000_123,
             DateTime::from_timestamp_millis(1_700_000_000_123).unwrap(),
         ),
@@ -163,8 +166,8 @@ async fn test_peer_down_notification_preserves_bmp_header_timestamp() {
         let state = new_state(MemoryStore::new());
         let metadata = UpdateMetadata {
             time_bmp_header_ns: time_bmp_header_ms,
-            router_socket: SocketAddr::from_str("[2001:db8::1]:179").unwrap(),
-            peer_addr: IpAddr::from_str("2001:db8::2").unwrap(),
+            router_socket: SocketAddr::from_str(router).unwrap(),
+            peer_addr: IpAddr::from_str(peer).unwrap(),
             peer_bgp_id: Ipv4Addr::from_str("192.0.2.0").unwrap(),
             peer_asn: 65000,
             is_post_policy: false,

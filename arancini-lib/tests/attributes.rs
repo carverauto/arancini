@@ -1,6 +1,6 @@
 //! Route attributes keep their meaning from the wire to the published update.
 
-use arancini_lib::update::{UpdateAttributes, UpdateMetadata, decode_updates};
+use arancini_lib::update::{Update, UpdateAttributes, UpdateMetadata, decode_updates};
 use bgpkit_parser::bgp::messages::parse_bgp_update_message;
 use bgpkit_parser::bmp::messages::RouteMonitoring;
 use bgpkit_parser::models::{AsnLength, BgpMessage};
@@ -16,11 +16,17 @@ fn attribute(flags: u8, attribute_type: u8, value: &[u8]) -> Vec<u8> {
 
 /// Decodes an UPDATE that announces 192.0.2.0/24 with these path attributes.
 fn decode(attributes: &[u8], asn_length: AsnLength) -> UpdateAttributes {
+    let updates = decode_routes(attributes, asn_length);
+    assert_eq!(updates.len(), 1);
+    updates[0].attrs.as_ref().clone()
+}
+
+fn decode_routes(attributes: &[u8], asn_length: AsnLength) -> Vec<Update> {
     let length = u16::try_from(attributes.len()).unwrap().to_be_bytes();
     let update = [&[0, 0][..], &length, attributes, &[24, 192, 0, 2]].concat();
     let update = parse_bgp_update_message(Bytes::from(update), false, &asn_length).unwrap();
     let peer = Ipv4Addr::new(198, 51, 100, 1);
-    let updates = decode_updates(
+    decode_updates(
         RouteMonitoring {
             bgp_message: BgpMessage::Update(update),
             tlvs: vec![],
@@ -35,9 +41,31 @@ fn decode(attributes: &[u8], asn_length: AsnLength) -> UpdateAttributes {
             is_adj_rib_out: false,
         },
     )
-    .unwrap();
-    assert_eq!(updates.len(), 1);
-    updates[0].attrs.as_ref().clone()
+    .unwrap()
+}
+
+#[test]
+fn mp_reach_next_hop_belongs_to_the_ipv6_announcement() {
+    // RFC 4760 MP_REACH_NLRI with a 16-byte next hop and 2001:db8::/32.
+    let reach = [
+        0, 2, 1, 16, 0x20, 1, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 32, 0x20, 1,
+        0x0d, 0xb8,
+    ];
+    let attributes = [
+        attribute(0x80, 14, &reach),
+        attribute(0x40, 3, &[192, 0, 2, 7]),
+    ]
+    .concat();
+    let updates = decode_routes(&attributes, AsnLength::Bits32);
+    assert_eq!(updates.len(), 2);
+    for (prefix, hop) in [
+        ("::ffff:192.0.2.0", "::ffff:192.0.2.7"),
+        ("2001:db8::", "2001:db8::3"),
+    ] {
+        let addr = prefix.parse::<IpAddr>().unwrap();
+        let route = updates.iter().find(|u| u.prefix_addr == addr).unwrap();
+        assert_eq!(route.attrs.next_hop, Some(hop.parse().unwrap()));
+    }
 }
 
 #[test]

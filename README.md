@@ -115,12 +115,17 @@ Use the report to capture current throughput and latency numbers for your target
 
 ## Route update format
 
-Each message on `arancini.updates.<router>.<peer-asn>.<afi>_<safi>` carries
-one unpacked, stream-framed [Cap'n Proto Update](arancini/schemas/update.capnp).
-Router, peer and prefix addresses use 16 bytes, with IPv4 mapped to IPv6.
-A missing next hop has a null data pointer. A missing router timestamp stays
-zero in `timeBmpHeaderNs` even when the receiver uses `timeReceivedNs` to
-order events.
+Each NATS message carries one unpacked, stream-framed
+[Cap'n Proto Update](arancini/schemas/update.capnp). The default subject is
+`arancini.updates.<router>.<peer-asn>.<afi>_<safi>`.
+Router, peer, prefix and next-hop addresses use 16 bytes, with IPv4 mapped
+to IPv6. A missing next hop has a null data pointer. An explicit `::` has
+16 zero bytes.
+
+Synthetic withdrawals set `synthetic = true` and `announced = false`.
+They carry the triggering BMP message's timestamp in `timeBmpHeaderNs`.
+If the router timestamp is missing, this field stays zero even when the
+receiver uses `timeReceivedNs` to order events.
 
 Read each optional scalar only when its corresponding `has...` bit is set.
 For example, `hasMultiExitDisc = true` with `multiExitDisc = 0` is an explicit

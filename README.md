@@ -10,9 +10,9 @@ Arancini is a high-performance fork of [Risotto](https://github.com/nxthdr/risot
 
 ## Key Features
 
-- **Thread-per-Core Architecture:** Powered by `monoio` and `io_uring`, Arancini pins worker threads to physical CPU cores, eliminating context switching and lock contention.
+- **Thread-per-Core Architecture:** Arancini uses `monoio` and `io_uring` and attempts to pin each worker to a CPU core. Each connection stays on one worker.
 - **Zero-Copy Ingest:** Utilizes registered buffer rings to DMA packets directly from the kernel to userspace.
-- **Shared-Nothing State:** Curation state is sharded across workers. Each core manages its own RIB, enabling lock-free deduplication and synthetic withdraw generation.
+- **Shared-Nothing State:** Each worker manages its own RIB for deduplication and synthetic withdrawals.
 - **NATS JetStream Native:** Replaces Kafka with high-performance async publishing to NATS, supporting fine-grained subject schemas (e.g., `arancini.updates.v4_192_0_2_1.64512.1_1`).
 - **Cloud-Native Persistence:** Supports state snapshots to local storage or NATS Object Store for seamless recovery in Kubernetes environments.
 
@@ -51,7 +51,7 @@ While Risotto provides a robust standard async implementation, Arancini is built
 |---|---|---|
 | Async Runtime | Tokio (Work-Stealing) | Monoio (Thread-per-Core) |
 | I/O Driver | Epoll / Kqueue | Linux `io_uring` |
-| State Locking | Global `Arc<Mutex>` | Lock-Free Shards |
+| State Locking | Global `Arc<Mutex>` | One mutex per worker shard |
 | Messaging | Kafka / Redpanda | NATS JetStream |
 | Memory Path | Heap-allocated `Vec` | Registered `BufRing` |
 
@@ -122,7 +122,10 @@ Router, peer, prefix and next-hop addresses use 16 bytes, with IPv4 mapped
 to IPv6. A missing next hop has a null data pointer. An explicit `::` has
 16 zero bytes. An IPv6 network with a mapped-looking address and a prefix
 length greater than 32 stays IPv6. The collector clears bits beyond the
-prefix length before matching or encoding a route.
+prefix length before matching or encoding a route. If one BGP UPDATE
+both announces and withdraws the same network in the same AFI/SAFI
+with the same optional path ID, the announcement takes precedence.
+Withdrawals for other path IDs still apply.
 
 Read `pathId` only when `hasPathId` is set. Zero is a valid identifier.
 Keep a `RouteSession` for each BMP connection and pass it to

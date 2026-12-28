@@ -1,7 +1,7 @@
 # Project Context
 
 ## Purpose
-Risotto is a high-performance BMP collector for BGP telemetry.
+See the [Arancini overview](../README.md) for the collector’s purpose and usage.
 
 Primary goals:
 - Accept BMP streams from routers (default `0.0.0.0:4000`)
@@ -11,11 +11,11 @@ Primary goals:
 - Expose Prometheus metrics (default `0.0.0.0:8080`)
 
 This repository contains:
-- `risotto`: collector binary application
-- `risotto-lib`: reusable BMP processing and state-machine library
+- `arancini`: collector binary application
+- `arancini-lib`: reusable BMP processing and state-machine library
 
 ## Tech Stack
-- Language: Rust (`edition = "2021"`)
+- Language: Rust (see the [workspace manifest](../Cargo.toml) for edition and toolchain requirements)
 - Runtime: Monoio workers and a Tokio sidecar
 - CLI/config: `clap` + `clap-verbosity-flag`
 - Parsing: `bgpkit-parser` (BMP/BGP decode)
@@ -27,8 +27,8 @@ This repository contains:
   - Logging: `tracing` + `tracing-subscriber`
   - Metrics: `metrics` + `metrics-exporter-prometheus`
 - Build/tooling:
-  - Cargo workspace with crates `risotto` and `risotto-lib`
-  - Forgejo Actions CI (`cargo check --locked`, `cargo test --locked`)
+  - Cargo workspace
+  - [GitHub Actions workflows](../.github/workflows)
   - Docker multi-stage builds using `cargo-chef`
   - Renovate for dependency update automation
 
@@ -86,7 +86,7 @@ This repository contains:
 - Preserve high-throughput async behavior; avoid blocking work in hot paths.
 - Keep BMP parsing strict (version/type/length validation in stream handler).
 - Maintain backward compatibility of serialized update payloads unless intentionally changing Cap'n Proto schema.
-- Stateful curation must remain optional (`--curation-disable` path keeps stateless forwarding behavior).
+- Curation is optional. See [route decoding](../README.md#route-update-format) for connection state requirements.
 - Operational defaults are significant:
   - BMP listener default: `0.0.0.0:4000`
   - Metrics endpoint default: `0.0.0.0:8080`

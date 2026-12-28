@@ -149,3 +149,66 @@ async fn test_peer_down_notification() {
 
     assert!(rx.try_recv().is_err());
 }
+
+#[tokio::test]
+async fn test_peer_down_notification_preserves_bmp_header_timestamp() {
+    for (time_bmp_header_ms, expected) in [
+        (0, DateTime::UNIX_EPOCH),
+        (
+            1_700_000_000_123,
+            DateTime::from_timestamp_millis(1_700_000_000_123).unwrap(),
+        ),
+    ] {
+        let (tx, mut rx) = channel(100);
+        let state = new_state(MemoryStore::new());
+        let metadata = UpdateMetadata {
+            time_bmp_header_ns: time_bmp_header_ms,
+            router_socket: SocketAddr::from_str("[2001:db8::1]:179").unwrap(),
+            peer_addr: IpAddr::from_str("2001:db8::2").unwrap(),
+            peer_bgp_id: Ipv4Addr::from_str("192.0.2.0").unwrap(),
+            peer_asn: 65000,
+            is_post_policy: false,
+            is_adj_rib_out: false,
+        };
+        let route_body = RouteMonitoring {
+            bgp_message: BgpMessage::Update(BgpUpdateMessage {
+                announced_prefixes: vec![NetworkPrefix {
+                    prefix: "10.0.1.0/24".parse().unwrap(),
+                    path_id: Some(0),
+                }],
+                withdrawn_prefixes: vec![],
+                attributes: Attributes::default(),
+            }),
+            tlvs: vec![],
+        };
+
+        route_monitoring(
+            Some(state.clone()),
+            tx.clone(),
+            metadata.clone(),
+            route_body,
+        )
+        .await
+        .unwrap();
+        let announced = rx.recv().await.unwrap();
+        assert!(announced.announced);
+        assert_eq!(announced.time_bmp_header_ns, expected);
+
+        peer_down_notification(
+            Some(state),
+            tx,
+            metadata,
+            PeerDownNotification {
+                reason: PeerDownReason::PeerDeConfigured,
+                data: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        let withdrawal = rx.recv().await.unwrap();
+        assert!(withdrawal.synthetic);
+        assert!(!withdrawal.announced);
+        assert_eq!(withdrawal.time_bmp_header_ns, expected);
+    }
+}

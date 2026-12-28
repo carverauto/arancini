@@ -12,7 +12,7 @@ use tracing::{debug, trace};
 
 use crate::sender::UpdateSender;
 use crate::state_store::store::StateStore;
-use crate::update::{Update, UpdateAttributes, UpdateMetadata, map_to_ipv6};
+use crate::update::{Update, UpdateAttributes, UpdateMetadata, bmp_header_timestamp, map_to_ipv6};
 
 pub type AsyncState<T> = Arc<Mutex<State<T>>>;
 pub type RouterPeerUpdate = (IpAddr, IpAddr, TimedPrefix);
@@ -104,7 +104,7 @@ impl Hash for TimedPrefix {
 pub fn synthesize_withdraw_update(prefix: &TimedPrefix, metadata: UpdateMetadata) -> Update {
     Update {
         time_received_ns: Utc::now(),
-        time_bmp_header_ns: Utc::now(),
+        time_bmp_header_ns: bmp_header_timestamp(metadata.time_bmp_header_ns),
         router_addr: map_to_ipv6(metadata.router_socket.ip()),
         router_port: metadata.router_socket.port(),
         peer_addr: map_to_ipv6(metadata.peer_addr),

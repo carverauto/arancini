@@ -75,6 +75,22 @@ impl Update {
     }
 }
 
+pub(crate) fn bmp_header_timestamp(time_bmp_header_ms: i64) -> DateTime<Utc> {
+    if time_bmp_header_ms == 0 {
+        return DateTime::<Utc>::UNIX_EPOCH;
+    }
+    Utc.timestamp_millis_opt(time_bmp_header_ms)
+        .single()
+        .filter(|dt| time_bmp_header_ms > 0 && dt.timestamp_nanos_opt().is_some())
+        .unwrap_or_else(|| {
+            warn!(
+                "failed to parse timestamp: {}, using UNIX_EPOCH",
+                time_bmp_header_ms
+            );
+            DateTime::<Utc>::UNIX_EPOCH
+        })
+}
+
 pub fn decode_updates(message: RouteMonitoring, metadata: UpdateMetadata) -> Option<Vec<Update>> {
     let bgp_update = match message.bgp_message {
         bgpkit_parser::models::BgpMessage::Update(update) => update,
@@ -118,17 +134,7 @@ pub fn decode_updates(message: RouteMonitoring, metadata: UpdateMetadata) -> Opt
     let attributes = &bgp_update.attributes;
     let communities: Vec<MetaCommunity> = attributes.iter_communities().collect();
 
-    // Parse timestamp once
-    let time_bmp_header_ns = Utc
-        .timestamp_millis_opt(metadata.time_bmp_header_ns)
-        .single()
-        .unwrap_or_else(|| {
-            warn!(
-                "failed to parse timestamp: {}, using Utc::now()",
-                metadata.time_bmp_header_ns
-            );
-            Utc::now()
-        });
+    let time_bmp_header_ns = bmp_header_timestamp(metadata.time_bmp_header_ns);
 
     let shared_attrs = Arc::new(UpdateAttributes {
         origin: attributes.origin().to_string(),

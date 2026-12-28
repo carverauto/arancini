@@ -125,14 +125,16 @@ length greater than 32 stays IPv6.
 
 Read `pathId` only when `hasPathId` is set. Zero is a valid identifier.
 Keep a `RouteSession` for each BMP connection and pass it to
-`process_bmp_message`. It remembers the ADD-PATH families negotiated by
+`process_bmp_message`. For BMP v3, it remembers the ADD-PATH families negotiated by
 both OPENs for each direction. Without a Peer Up, routes are decoded as
 ordinary prefixes without ADD-PATH. Send a Peer Up before routing updates
 on a new session.
 
-Route snapshots now use the `v2` namespace for local files and NATS
-objects. A fresh table is built from the incoming routes. Older snapshots
-lack path identifiers and cannot be used to generate withdrawals.
+Curation tracks the address family and optional path identifier for each
+route and preserves both in snapshots and synthetic withdrawals. Each
+worker restores its table from a `v2` local file or NATS snapshot when
+available. On upgrade from older snapshots, workers start empty and
+rebuild from incoming routes because the old format lacks path identifiers.
 
 Synthetic withdrawals set `synthetic = true` and `announced = false`.
 They carry the triggering BMP message's timestamp in `timeBmpHeaderNs`.

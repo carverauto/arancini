@@ -181,7 +181,7 @@ pub struct Cli {
     #[arg(long, default_value = "arancini.updates")]
     pub nats_subject: String,
 
-    /// Max number of in-flight JetStream ACK futures handled by sidecar
+    /// Maximum number of outstanding JetStream acknowledgements (must be positive)
     #[arg(long, default_value = "4096")]
     pub nats_max_in_flight_acks: std::num::NonZeroUsize,
 
@@ -210,15 +210,15 @@ pub struct Cli {
     pub metrics_address: String,
 
     /// Disable curation (deduplication and synthetic withdraws)
-    /// When disabled, all BMP updates are forwarded as-is without state tracking
+    /// Session negotiation still applies when curation is disabled
     #[arg(long)]
     pub curation_disable: bool,
 
-    /// Path to save curation state file
+    /// Base path for per-worker local curation snapshots
     #[arg(long, default_value = "state.bin")]
     pub curation_state_path: String,
 
-    /// Interval (in seconds) to save curation state to disk
+    /// Interval in seconds between curation snapshots
     #[arg(long, default_value_t = 10)]
     pub curation_state_interval: u64,
 

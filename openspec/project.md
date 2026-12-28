@@ -59,7 +59,7 @@ This repository contains:
 - State model:
   - `StateStore` trait abstraction in `risotto-lib`
   - Default in-memory implementation: `MemoryStore`
-  - Periodic snapshot/restore via postcard file (`state.bin` by default)
+  - Workers persist state with postcard. See [snapshot compatibility](../README.md#route-update-format) before upgrading.
 - Serialization model:
   - Internal update representation in Rust structs (`risotto-lib::update::Update`)
   - Wire payloads encoded with Cap'n Proto schema from `arancini/schemas/update.capnp`

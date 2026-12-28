@@ -2,7 +2,7 @@
 //! A path ID can itself look like a valid ordinary NLRI. A successful parse
 //! alone cannot disambiguate those messages.
 
-use crate::update::PeerKey;
+use crate::update::{PeerKey, valid_mp_reach_next_hop};
 use anyhow::{Context, Result, ensure};
 use bgpkit_parser::bgp::{attributes::parse_attributes, parse_bgp_message};
 use bgpkit_parser::bmp::{
@@ -139,6 +139,14 @@ fn check_nlri(attrs: &Attributes) -> Result<()> {
             _ => {}
         }
     }
+    for value in attrs {
+        if let AttributeValue::MpReachNlri(nlri) = value {
+            ensure!(
+                valid_mp_reach_next_hop(nlri),
+                "malformed MP_REACH_NLRI next hop"
+            );
+        }
+    }
     Ok(())
 }
 
@@ -237,9 +245,10 @@ fn negotiated_update(
             && parsed
                 .and_then(|n| n.prefixes.first())
                 .is_some_and(|p| p.path_id.is_some());
-        if m.add != add || guessed {
+        let reparse = m.add != add;
+        if reparse || guessed {
             let raw = data.slice(attr_start + m.raw.start..attr_start + m.raw.end);
-            repair_carrier(&mut u.attributes, raw, asn, m)?;
+            repair_carrier(&mut u.attributes, raw, asn, m, reparse)?;
         }
     }
     check_nlri(&u.attributes)?;
@@ -268,14 +277,42 @@ fn read_ordinary(mut bytes: Bytes, afi: Afi, list: &mut Vec<NetworkPrefix>) -> R
 }
 
 // bgpkit takes one ADD-PATH switch for a whole UPDATE. Only a mixed
-// negotiation or an ambiguous default route needs a second attribute parse.
-fn repair_carrier(attrs: &mut Attributes, raw: Bytes, asn: &AsnLength, m: Carrier) -> Result<()> {
-    let parsed = parse_attributes(raw.clone(), asn, m.add, None, None, None)?;
-    check_nlri(&parsed)?;
-    let mut replacement = parsed
-        .into_attributes_iter()
-        .find(|a| a.value.attr_type() == m.kind)
-        .context("missing negotiated MP attribute")?;
+// negotiation needs a second attribute parse; an ambiguous default route
+// reuses the parsed carrier and re-reads ordinary prefixes.
+fn repair_carrier(
+    attrs: &mut Attributes,
+    raw: Bytes,
+    asn: &AsnLength,
+    m: Carrier,
+    reparse: bool,
+) -> Result<()> {
+    let prior = std::mem::take(attrs);
+    for warning in prior.validation_warnings() {
+        match warning {
+            BgpValidationWarning::OptionalAttributeError { attr_type, .. }
+            | BgpValidationWarning::PartialAttributeError { attr_type, .. }
+                if reparse && *attr_type == m.kind => {}
+            other => attrs.add_validation_warning(other.clone()),
+        }
+    }
+    let mut existing = None;
+    for attr in prior.into_attributes_iter() {
+        if attr.value.attr_type() == m.kind {
+            existing = Some(attr);
+        } else {
+            attrs.add_attr(attr);
+        }
+    }
+    let mut replacement = if reparse {
+        let parsed = parse_attributes(raw.clone(), asn, m.add, None, None, None)?;
+        check_nlri(&parsed)?;
+        parsed
+            .into_attributes_iter()
+            .find(|a| a.value.attr_type() == m.kind)
+            .context("missing negotiated MP attribute")?
+    } else {
+        existing.context("missing negotiated MP attribute")?
+    };
     let nlri = match &mut replacement.value {
         AttributeValue::MpReachNlri(n) | AttributeValue::MpUnreachNlri(n) => n,
         _ => anyhow::bail!("invalid MP attribute"),
@@ -290,20 +327,6 @@ fn repair_carrier(attrs: &mut Attributes, raw: Bytes, asn: &AsnLength, m: Carrie
         read_ordinary(raw.slice(start..), nlri.afi, &mut nlri.prefixes)?;
     }
 
-    let prior = std::mem::take(attrs);
-    for warning in prior.validation_warnings() {
-        match warning {
-            BgpValidationWarning::OptionalAttributeError { attr_type, .. }
-            | BgpValidationWarning::PartialAttributeError { attr_type, .. }
-                if *attr_type == m.kind => {}
-            other => attrs.add_validation_warning(other.clone()),
-        }
-    }
-    attrs.extend(
-        prior
-            .into_attributes_iter()
-            .filter(|a| a.value.attr_type() != m.kind),
-    );
     attrs.add_attr(replacement);
     Ok(())
 }

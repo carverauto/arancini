@@ -114,6 +114,10 @@ pub fn update(flags: u8, v4: &[u8], mp: &[u8], withdraw: bool) -> Bytes {
     update_for_peer(0, 0, flags, v4, mp, withdraw)
 }
 
+pub fn update_mixed(flags: u8, withdrawn: &[u8], mp: &[u8], announced: &[u8]) -> Bytes {
+    update_parts_for_peer(0, 0, flags, withdrawn, mp, announced)
+}
+
 pub fn update_for_peer(
     peer_type: u8,
     distinguisher: u64,
@@ -127,6 +131,17 @@ pub fn update_for_peer(
     } else {
         (&[][..], v4)
     };
+    update_parts_for_peer(peer_type, distinguisher, flags, removed, mp, added)
+}
+
+fn update_parts_for_peer(
+    peer_type: u8,
+    distinguisher: u64,
+    flags: u8,
+    removed: &[u8],
+    mp: &[u8],
+    added: &[u8],
+) -> Bytes {
     let mut data = Vec::from((removed.len() as u16).to_be_bytes());
     data.extend_from_slice(removed);
     data.extend_from_slice(&(mp.len() as u16).to_be_bytes());

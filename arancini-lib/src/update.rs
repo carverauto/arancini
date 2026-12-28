@@ -2,11 +2,13 @@ mod communities;
 pub use communities::new_communities;
 use communities::{extract_extended_communities, extract_large_communities};
 
+use ahash::RandomState;
 use bgpkit_parser::bmp::messages::{BmpMessage, BmpPerPeerHeader, PerPeerFlags, RouteMonitoring};
 use bgpkit_parser::models::*;
 use chrono::{DateTime, TimeZone, Utc};
 use core::net::IpAddr;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use tracing::warn;
@@ -180,6 +182,55 @@ pub(crate) fn bmp_header_timestamp(time_bmp_header_ms: i64) -> DateTime<Utc> {
         })
 }
 
+pub(crate) fn valid_mp_reach_next_hop(nlri: &Nlri) -> bool {
+    match (nlri.afi, nlri.safi) {
+        (Afi::Ipv4, Safi::Unicast | Safi::Multicast | Safi::UnicastMulticast | Safi::MplsLabel)
+        | (Afi::L2vpn, Safi::Evpn)
+        | (Afi::LinkState, Safi::LinkState) => matches!(
+            nlri.next_hop,
+            Some(
+                NextHopAddress::Ipv4(_)
+                    | NextHopAddress::Ipv6(_)
+                    | NextHopAddress::Ipv6LinkLocal(_, _)
+            )
+        ),
+        (Afi::Ipv6, Safi::Unicast | Safi::Multicast | Safi::UnicastMulticast | Safi::MplsLabel) => {
+            matches!(
+                nlri.next_hop,
+                Some(NextHopAddress::Ipv6(_) | NextHopAddress::Ipv6LinkLocal(_, _))
+            )
+        }
+        (Afi::Ipv4, Safi::MplsVpn | Safi::MulticastVpn) => match nlri.next_hop {
+            Some(NextHopAddress::Ipv4(_)) => true,
+            Some(NextHopAddress::VpnIpv6(rd, _)) => rd.0 == [0; 8],
+            Some(NextHopAddress::VpnIpv6LinkLocal(rd1, _, rd2, _)) => {
+                rd1.0 == [0; 8] && rd2.0 == [0; 8]
+            }
+            _ => false,
+        },
+        (Afi::Ipv6, Safi::MplsVpn | Safi::MulticastVpn) => match nlri.next_hop {
+            Some(NextHopAddress::VpnIpv6(rd, _)) => rd.0 == [0; 8],
+            Some(NextHopAddress::VpnIpv6LinkLocal(rd1, _, rd2, _)) => {
+                rd1.0 == [0; 8] && rd2.0 == [0; 8]
+            }
+            _ => false,
+        },
+        (Afi::Ipv4 | Afi::Ipv6, Safi::FlowSpec | Safi::FlowSpecL3Vpn) => nlri.next_hop.is_none(),
+        _ => false,
+    }
+}
+
+type RouteKey = ((u16, u8), IpAddr, u8, Option<u32>);
+
+fn route_key(family: (u16, u8), prefix: &NetworkPrefix) -> RouteKey {
+    (
+        family,
+        map_to_ipv6(prefix.prefix.network()),
+        prefix.prefix.prefix_len(),
+        prefix.path_id,
+    )
+}
+
 pub fn decode_updates(message: RouteMonitoring, metadata: UpdateMetadata) -> Option<Vec<Update>> {
     let bgp_update = match message.bgp_message {
         bgpkit_parser::models::BgpMessage::Update(update) => update,
@@ -188,13 +239,15 @@ pub fn decode_updates(message: RouteMonitoring, metadata: UpdateMetadata) -> Opt
 
     let attributes = &bgp_update.attributes;
     let reach = attributes.get_reachable_nlri();
+    if reach.is_some_and(|nlri| !valid_mp_reach_next_hop(nlri)) {
+        return None;
+    }
     let unreach = attributes.get_unreachable_nlri();
     let mp_announced = reach.map_or(&[][..], |nlri| nlri.prefixes.as_slice());
     let mp_withdrawn = unreach.map_or(&[][..], |nlri| nlri.prefixes.as_slice());
-    let count = bgp_update.announced_prefixes.len()
-        + bgp_update.withdrawn_prefixes.len()
-        + mp_announced.len()
-        + mp_withdrawn.len();
+    let announced_count = bgp_update.announced_prefixes.len() + mp_announced.len();
+    let withdrawn_count = bgp_update.withdrawn_prefixes.len() + mp_withdrawn.len();
+    let count = announced_count + withdrawn_count;
     if count == 0 {
         return None;
     }
@@ -252,6 +305,21 @@ pub fn decode_updates(message: RouteMonitoring, metadata: UpdateMetadata) -> Opt
         announced: false,
     };
 
+    let announced_keys = (announced_count > 0 && withdrawn_count > 0).then(|| {
+        let mut keys = HashSet::with_capacity_and_hasher(announced_count, RandomState::default());
+        keys.extend(
+            bgp_update
+                .announced_prefixes
+                .iter()
+                .map(|p| route_key((1, 1), p)),
+        );
+        if let Some(nlri) = reach {
+            let family = (u16::from(nlri.afi), u8::from(nlri.safi));
+            keys.extend(mp_announced.iter().map(|p| route_key(family, p)));
+        }
+        keys
+    });
+
     // MP attributes belong to the NLRI in that carrier. Classic routes
     // sharing the UPDATE must keep their own family and next hop.
     let mut updates = Vec::with_capacity(count);
@@ -266,7 +334,17 @@ pub fn decode_updates(message: RouteMonitoring, metadata: UpdateMetadata) -> Opt
         (mp_announced, true, mp_hop, reach),
         (mp_withdrawn, false, None, unreach),
     ] {
-        if prefixes.is_empty() {
+        let family = mp.map_or((1, 1), |nlri| (u16::from(nlri.afi), u8::from(nlri.safi)));
+        let mut iter = prefixes
+            .iter()
+            .filter(|prefix| {
+                announced
+                    || announced_keys
+                        .as_ref()
+                        .is_none_or(|keys| !keys.contains(&route_key(family, prefix)))
+            })
+            .peekable();
+        if iter.peek().is_none() {
             continue;
         }
         if mp.is_some() || base_update.attrs.next_hop != hop {
@@ -280,7 +358,7 @@ pub fn decode_updates(message: RouteMonitoring, metadata: UpdateMetadata) -> Opt
             attrs.mp_unreach_afi = afi.filter(|_| !announced);
             attrs.mp_unreach_safi = safi.filter(|_| !announced);
         }
-        updates.extend(prefixes.iter().map(|prefix| Update {
+        updates.extend(iter.map(|prefix| Update {
             prefix_addr: map_to_ipv6(prefix.prefix.network()),
             prefix_len: prefix.prefix.prefix_len(),
             path_id: prefix.path_id,

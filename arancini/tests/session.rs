@@ -1,11 +1,29 @@
 mod frames;
 
+use arancini_lib::process_bmp_message;
 use arancini_lib::session::RouteSession;
+use arancini_lib::state::{AsyncState, new_state};
+use arancini_lib::state_store::memory::MemoryStore;
 use arancini_lib::update::{Update, decode_updates, new_metadata};
 use bgpkit_parser::bmp::messages::BmpMessageBody;
 use bytes::Bytes;
 use frames::*;
 use hegel::{TestCase, generators as gs};
+use tokio::sync::mpsc::Sender;
+
+async fn feed(
+    state: &AsyncState<MemoryStore>,
+    tx: &Sender<Update>,
+    session: &mut RouteSession,
+    frames: impl IntoIterator<Item = Bytes>,
+) {
+    let router = "192.0.2.3:11019".parse().unwrap();
+    for mut f in frames {
+        process_bmp_message(Some(state.clone()), tx.clone(), router, session, &mut f)
+            .await
+            .unwrap();
+    }
+}
 
 fn routes(session: &mut RouteSession, mut frame: Bytes) -> Vec<Update> {
     let msg = session.decode(&mut frame).unwrap();
@@ -144,56 +162,76 @@ fn malformed_multiprotocol_framing_is_never_silently_dropped() {
 
 #[test]
 fn malformed_mp_reach_next_hop_is_rejected_on_initial_and_repaired_paths() {
-    let vpn_nh = [
-        0, 0, 0, 0, 0, 0, 0, 0, 0x20, 1, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
-    ];
-    let nonzero_rd_nh = [
-        0, 1, 0, 0, 0, 0, 0, 1, 0x20, 1, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
-    ];
+    let v4_nh = [192, 0, 2, 9];
+    let v6_nh = [0x20, 1, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+    let v6_ll = [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+    let v6_pair = [v6_nh, v6_ll].concat();
+    let vpn_nh = [&[0u8; 8][..], &v6_nh].concat();
+    let vpn_pair = [&[0u8; 8][..], &v6_nh, &[0u8; 8][..], &v6_ll].concat();
+    let nonzero_rd_nh = [&[0, 1, 0, 0, 0, 0, 0, 1][..], &v6_nh].concat();
+    let v4_nlri = [24, 198, 51, 100];
+    let v6_nlri = [32, 0x20, 1, 0x0d, 0xb8];
+    let v6_default = [0, 24, 0x20, 1, 8, 0];
+    let v6_add = [0, 0, 0, 7, 32, 0x20, 1, 0x0d, 0xb8];
+
     let mut unnegotiated = RouteSession::default();
     for mut pkt in [
-        update(0, &[], &mp_reach(1, 1, &[], &[24, 198, 51, 100]), false),
+        update(0, &[], &mp_reach(1, 1, &[], &v4_nlri), false),
         update(
             0,
             &[],
             &mp_reach(1, 1, &[], &[0, 24, 198, 51, 100, 0]),
             false,
         ),
-        update(0, &[], &mp_reach(1, 1, &vpn_nh, &[24, 198, 51, 100]), false),
-        update(
-            0,
-            &[],
-            &mp_reach(1, 128, &nonzero_rd_nh, &[24, 198, 51, 100]),
-            false,
-        ),
+        update(0, &[], &mp_reach(1, 1, &vpn_nh, &v4_nlri), false),
+        update(0, &[], &mp_reach(1, 128, &nonzero_rd_nh, &v4_nlri), false),
+        update(0, &[], &mp_reach(2, 1, &[], &v6_nlri), false),
+        update(0, &[], &mp_reach(2, 1, &[], &v6_default), false),
+        update(0, &[], &mp_reach(2, 1, &v4_nh, &v6_nlri), false),
+        update(0, &[], &mp_reach(2, 1, &vpn_nh, &v6_nlri), false),
+        update(0, &[], &mp_reach(2, 1, &vpn_pair, &v6_nlri), false),
+        update(0, &[], &mp_reach(2, 2, &[], &v6_nlri), false),
+        update(0, &[], &mp_reach(2, 128, &[], &v6_nlri), false),
+        update(0, &[], &mp_reach(2, 128, &v6_nh, &v6_nlri), false),
+        update(0, &[], &mp_reach(2, 128, &nonzero_rd_nh, &v6_nlri), false),
     ] {
         assert!(unnegotiated.decode(&mut pkt).is_err());
     }
-    let mut negotiated = session(1);
+    let mut neg_v4 = session(1);
     for mut pkt in [
         update(0, &[], &mp_reach(1, 1, &[], &ipv4(Some(7))), false),
-        update(
-            0,
-            &ipv4(Some(7)),
-            &mp_reach(1, 2, &[], &[24, 198, 51, 100]),
-            false,
-        ),
+        update(0, &ipv4(Some(7)), &mp_reach(1, 2, &[], &v4_nlri), false),
+        update(0, &ipv4(Some(7)), &mp_reach(2, 1, &[], &v6_nlri), false),
+        update(0, &ipv4(Some(7)), &mp_reach(2, 1, &v4_nh, &v6_nlri), false),
+        update(0, &ipv4(Some(7)), &mp_reach(2, 1, &vpn_nh, &v6_nlri), false),
     ] {
-        assert!(negotiated.decode(&mut pkt).is_err());
+        assert!(neg_v4.decode(&mut pkt).is_err());
     }
-    let valid = mp_reach(1, 1, &[192, 0, 2, 9], &[24, 198, 51, 100]);
-    let ok = routes(&mut unnegotiated, update(0, &[], &valid, false));
-    assert_eq!(ok.len(), 1);
-    assert_eq!(
-        ok[0].attrs.next_hop,
-        Some("::ffff:192.0.2.9".parse().unwrap())
-    );
+    let mut neg_v6 = session(2);
+    for mut pkt in [
+        update(0, &[], &mp_reach(2, 1, &[], &v6_add), false),
+        update(0, &ipv4(None), &mp_reach(2, 1, &[], &v6_add), false),
+        update(0, &ipv4(None), &mp_reach(2, 1, &v4_nh, &v6_add), false),
+        update(0, &ipv4(None), &mp_reach(2, 1, &vpn_nh, &v6_add), false),
+    ] {
+        assert!(neg_v6.decode(&mut pkt).is_err());
+    }
+    for (afi, safi, nh, nlri, expected) in [
+        (1, 1, &v4_nh[..], &v4_nlri[..], "::ffff:192.0.2.9"),
+        (2, 1, &v6_nh[..], &v6_nlri[..], "2001:db8::1"),
+        (2, 1, &v6_pair[..], &v6_nlri[..], "2001:db8::1"),
+    ] {
+        let ok = routes(
+            &mut unnegotiated,
+            update(0, &[], &mp_reach(afi, safi, nh, nlri), false),
+        );
+        assert_eq!(ok.len(), 1);
+        assert_eq!(ok[0].attrs.next_hop, Some(expected.parse().unwrap()));
+    }
 }
 
 #[tokio::test]
 async fn non_zero_trailing_prefix_bits_canonicalize_across_all_carriers_and_snapshots() {
-    use arancini_lib::{process_bmp_message, state::new_state, state_store::memory::MemoryStore};
-    let router = "192.0.2.3:11019".parse().unwrap();
     let v4_dirty = [0, 0, 0, 7, 20, 10, 0, 15];
     let v4_clean = [0, 0, 0, 7, 20, 10, 0, 0];
     let v6_dirty = [0, 0, 0, 7, 44, 0x20, 0x01, 0x0d, 0xb8, 0x00, 0x0f];
@@ -203,26 +241,22 @@ async fn non_zero_trailing_prefix_bits_canonicalize_across_all_carriers_and_snap
     let state = new_state(MemoryStore::new());
     let (tx, mut rx) = tokio::sync::mpsc::channel(16);
 
-    for mut f in [
-        peer_up(1, 1, 2),
-        update(0, &v4_dirty, &[], false),
-        update(0, &v4_clean, &[], true),
-        update(0, &v4_clean, &[], false),
-        update(0, &v4_dirty, &[], true),
-        update(0, &[], &mp_reach(1, 1, &[192, 0, 2, 9], &v4_dirty), false),
-        update(0, &[], &mp_unreach(1, 1, &v4_clean), true),
-        frame(2, 0, &[4]),
-    ] {
-        process_bmp_message(
-            Some(state.clone()),
-            tx.clone(),
-            router,
-            &mut session,
-            &mut f,
-        )
-        .await
-        .unwrap();
-    }
+    feed(
+        &state,
+        &tx,
+        &mut session,
+        [
+            peer_up(1, 1, 2),
+            update(0, &v4_dirty, &[], false),
+            update(0, &v4_clean, &[], true),
+            update(0, &v4_clean, &[], false),
+            update(0, &v4_dirty, &[], true),
+            update(0, &[], &mp_reach(1, 1, &[192, 0, 2, 9], &v4_dirty), false),
+            update(0, &[], &mp_unreach(1, 1, &v4_clean), true),
+            frame(2, 0, &[4]),
+        ],
+    )
+    .await;
     let expected_v4: std::net::IpAddr = "::ffff:10.0.0.0".parse().unwrap();
     for announced in [true, false, true, false, true, false] {
         let r = rx.try_recv().unwrap();
@@ -234,20 +268,16 @@ async fn non_zero_trailing_prefix_bits_canonicalize_across_all_carriers_and_snap
     assert!(rx.try_recv().is_err());
 
     let state_v6 = new_state(MemoryStore::new());
-    for mut f in [
-        peer_up(2, 1, 2),
-        update(0, &[], &mp_reach(2, 1, &v6_nh, &v6_dirty), false),
-    ] {
-        process_bmp_message(
-            Some(state_v6.clone()),
-            tx.clone(),
-            router,
-            &mut session,
-            &mut f,
-        )
-        .await
-        .unwrap();
-    }
+    feed(
+        &state_v6,
+        &tx,
+        &mut session,
+        [
+            peer_up(2, 1, 2),
+            update(0, &[], &mp_reach(2, 1, &v6_nh, &v6_dirty), false),
+        ],
+    )
+    .await;
     let expected_v6: std::net::IpAddr = "2001:db8::".parse().unwrap();
     let r = rx.try_recv().unwrap();
     assert_eq!(
@@ -257,20 +287,16 @@ async fn non_zero_trailing_prefix_bits_canonicalize_across_all_carriers_and_snap
 
     let snapshot = postcard::to_allocvec(&state_v6.lock().await.store).unwrap();
     let restored = new_state(postcard::from_bytes::<MemoryStore>(&snapshot).unwrap());
-    for mut f in [
-        update(0, &[], &mp_unreach(2, 1, &v6_clean), true),
-        frame(2, 0, &[4]),
-    ] {
-        process_bmp_message(
-            Some(restored.clone()),
-            tx.clone(),
-            router,
-            &mut session,
-            &mut f,
-        )
-        .await
-        .unwrap();
-    }
+    feed(
+        &restored,
+        &tx,
+        &mut session,
+        [
+            update(0, &[], &mp_unreach(2, 1, &v6_clean), true),
+            frame(2, 0, &[4]),
+        ],
+    )
+    .await;
     let r = rx.try_recv().unwrap();
     assert_eq!(
         (
@@ -282,6 +308,49 @@ async fn non_zero_trailing_prefix_bits_canonicalize_across_all_carriers_and_snap
         ),
         (expected_v6, 44, Some(7), false, false)
     );
+    assert!(rx.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn overlapping_announcement_and_withdrawal_keeps_matching_path_and_withdraws_distinct_id() {
+    let id7_dirty = [0, 0, 0, 7, 20, 10, 0, 15];
+    let id7_clean = [0, 0, 0, 7, 20, 10, 0, 0];
+    let id8_clean = [0, 0, 0, 8, 20, 10, 0, 0];
+    let mut session = RouteSession::default();
+    let state = new_state(MemoryStore::new());
+    let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+
+    feed(
+        &state,
+        &tx,
+        &mut session,
+        [
+            peer_up(1, 1, 2),
+            update(0, &id8_clean, &[], false),
+            update_mixed(0, &[id7_clean, id8_clean].concat(), &[], &id7_dirty),
+            frame(2, 0, &[4]),
+        ],
+    )
+    .await;
+    let expected: std::net::IpAddr = "::ffff:10.0.0.0".parse().unwrap();
+    for (id, announced, synthetic) in [
+        (8, true, false),
+        (7, true, false),
+        (8, false, false),
+        (7, false, true),
+    ] {
+        let r = rx.try_recv().unwrap();
+        assert_eq!(
+            (
+                r.prefix_addr,
+                r.prefix_len,
+                r.path_id,
+                r.announced,
+                r.synthetic
+            ),
+            (expected, 20, Some(id), announced, synthetic)
+        );
+    }
     assert!(rx.try_recv().is_err());
 }
 
@@ -305,15 +374,26 @@ fn negotiated_plain_multiprotocol_default_routes_are_not_guessed_as_add_path() {
         mp.truncate(mp.len() - 13);
         mp.extend_from_slice(&[0, 24, 0x20, 1, 8, 0]);
         mp[2] = (mp.len() - 3) as u8;
-        for mut s in [RouteSession::default(), session(1)] {
-            let list = routes(&mut s, update(0, &[], &mp, withdraw));
-            assert_eq!(list.len(), 3);
+        let expected_nh = (!withdraw).then(|| "2001:db8::1".parse().unwrap());
+        for (mut s, v4) in [
+            (RouteSession::default(), Vec::new()),
+            (session(1), Vec::new()),
+            (session(1), ipv4(Some(7))),
+        ] {
+            let list = routes(&mut s, update(0, &v4, &mp, withdraw));
+            let v6: Vec<_> = list
+                .iter()
+                .filter(|u| u.address_family() == (2, 1))
+                .collect();
             assert_eq!(
-                list.iter().map(|u| u.prefix_len).collect::<Vec<_>>(),
+                v6.iter().map(|u| u.prefix_len).collect::<Vec<_>>(),
                 [0, 24, 0]
             );
-            assert!(list.iter().all(|u| u.path_id.is_none()));
-            assert!(list.iter().all(|u| u.announced != withdraw));
+            assert!(
+                v6.iter()
+                    .all(|u| u.path_id.is_none() && u.announced != withdraw)
+            );
+            assert!(v6.iter().all(|u| u.attrs.next_hop == expected_nh));
         }
     }
 }
@@ -357,31 +437,25 @@ fn synthetic_updates_use_the_correct_family_for_mapped_ipv6_networks_and_multica
 
 #[tokio::test]
 async fn processor_tracks_path_zero_and_withdraws_only_its_surviving_sibling() {
-    use arancini_lib::{process_bmp_message, state::new_state, state_store::memory::MemoryStore};
     let mut session = RouteSession::default();
     let state = new_state(MemoryStore::new());
     let (tx, mut rx) = tokio::sync::mpsc::channel(16);
-    let router = "192.0.2.3:11019".parse().unwrap();
     let first = ipv6(Some(0), false);
-    for mut frame in [
-        peer_up(2, 1, 2),
-        update(0, &[], &first, false),
-        update(0, &[], &first, false),
-        update(0, &[], &ipv6(Some(0x8000_0001), false), false),
-        update(0, &[], &ipv6(Some(0), true), true),
-        update(0, &[], &ipv6(Some(0), true), true),
-        frame(2, 0, &[4]),
-    ] {
-        process_bmp_message(
-            Some(state.clone()),
-            tx.clone(),
-            router,
-            &mut session,
-            &mut frame,
-        )
-        .await
-        .unwrap();
-    }
+    feed(
+        &state,
+        &tx,
+        &mut session,
+        [
+            peer_up(2, 1, 2),
+            update(0, &[], &first, false),
+            update(0, &[], &first, false),
+            update(0, &[], &ipv6(Some(0x8000_0001), false), false),
+            update(0, &[], &ipv6(Some(0), true), true),
+            update(0, &[], &ipv6(Some(0), true), true),
+            frame(2, 0, &[4]),
+        ],
+    )
+    .await;
     for (id, announced, synthetic) in [
         (0, true, false),
         (0x8000_0001, true, false),
@@ -395,110 +469,63 @@ async fn processor_tracks_path_zero_and_withdraws_only_its_surviving_sibling() {
         );
         assert_eq!(route.address_family(), (2, 1));
     }
-    assert!(matches!(
-        rx.try_recv(),
-        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
-    ));
+    assert!(rx.try_recv().is_err());
 }
 
 #[tokio::test]
 async fn distinct_peers_sharing_an_address_stay_isolated_through_withdrawals_and_snapshots() {
-    use arancini_lib::{process_bmp_message, state::new_state, state_store::memory::MemoryStore};
     let mut session = RouteSession::default();
     let state = new_state(MemoryStore::new());
     let (tx, mut rx) = tokio::sync::mpsc::channel(16);
-    let router = "192.0.2.3:11019".parse().unwrap();
     let mp = ipv6(Some(7), false);
 
-    for mut frame in [
-        peer_up_for_peer(1, 0x0001_0000_0001, 2, 1, 2),
-        peer_up_for_peer(1, 0x0001_0000_0002, 2, 1, 2),
-        update_for_peer(1, 0x0001_0000_0001, 0, &[], &mp, false),
-        update_for_peer(1, 0x0001_0000_0002, 0, &[], &mp, false),
-    ] {
-        process_bmp_message(
-            Some(state.clone()),
-            tx.clone(),
-            router,
-            &mut session,
-            &mut frame,
-        )
-        .await
-        .unwrap();
-    }
-
+    feed(
+        &state,
+        &tx,
+        &mut session,
+        [
+            peer_up_for_peer(1, 0x0001_0000_0001, 2, 1, 2),
+            peer_up_for_peer(1, 0x0001_0000_0002, 2, 1, 2),
+            update_for_peer(1, 0x0001_0000_0001, 0, &[], &mp, false),
+            update_for_peer(1, 0x0001_0000_0002, 0, &[], &mp, false),
+        ],
+    )
+    .await;
     for expected_rd in [0x0001_0000_0001_u64, 0x0001_0000_0002_u64] {
-        let route = rx.try_recv().unwrap();
+        let r = rx.try_recv().unwrap();
         assert_eq!(
             (
-                route.peer_type,
-                route.peer_distinguisher,
-                route.path_id,
-                route.announced,
-                route.synthetic
+                r.peer_type,
+                r.peer_distinguisher,
+                r.path_id,
+                r.announced,
+                r.synthetic
             ),
             (1, expected_rd, Some(7), true, false)
         );
     }
 
-    let snapshot = {
-        let lock = state.lock().await;
-        postcard::to_allocvec(&lock.store).unwrap()
-    };
-    let restored: MemoryStore = postcard::from_bytes(&snapshot).unwrap();
-    let restored_state = new_state(restored);
-
-    let mut down_vrf1 = frame_for_peer(2, 1, 0x0001_0000_0001, 0, &[4]);
-    process_bmp_message(
-        Some(restored_state.clone()),
-        tx.clone(),
-        router,
-        &mut session,
-        &mut down_vrf1,
-    )
-    .await
-    .unwrap();
-
-    let w1 = rx.try_recv().unwrap();
-    assert_eq!(
-        (
-            w1.peer_type,
-            w1.peer_distinguisher,
-            w1.path_id,
-            w1.announced,
-            w1.synthetic
-        ),
-        (1, 0x0001_0000_0001, Some(7), false, true)
-    );
-    assert!(matches!(
-        rx.try_recv(),
-        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
-    ));
-
-    let mut down_vrf2 = frame_for_peer(2, 1, 0x0001_0000_0002, 0, &[4]);
-    process_bmp_message(
-        Some(restored_state.clone()),
-        tx,
-        router,
-        &mut session,
-        &mut down_vrf2,
-    )
-    .await
-    .unwrap();
-
-    let w2 = rx.try_recv().unwrap();
-    assert_eq!(
-        (
-            w2.peer_type,
-            w2.peer_distinguisher,
-            w2.path_id,
-            w2.announced,
-            w2.synthetic
-        ),
-        (1, 0x0001_0000_0002, Some(7), false, true)
-    );
-    assert!(matches!(
-        rx.try_recv(),
-        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
-    ));
+    let snapshot = postcard::to_allocvec(&state.lock().await.store).unwrap();
+    let restored = new_state(postcard::from_bytes::<MemoryStore>(&snapshot).unwrap());
+    for expected_rd in [0x0001_0000_0001_u64, 0x0001_0000_0002_u64] {
+        feed(
+            &restored,
+            &tx,
+            &mut session,
+            [frame_for_peer(2, 1, expected_rd, 0, &[4])],
+        )
+        .await;
+        let w = rx.try_recv().unwrap();
+        assert_eq!(
+            (
+                w.peer_type,
+                w.peer_distinguisher,
+                w.path_id,
+                w.announced,
+                w.synthetic
+            ),
+            (1, expected_rd, Some(7), false, true)
+        );
+        assert!(rx.try_recv().is_err());
+    }
 }

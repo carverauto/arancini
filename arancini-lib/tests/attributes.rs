@@ -21,10 +21,17 @@ fn decode(attributes: &[u8], asn_length: AsnLength) -> UpdateAttributes {
     updates[0].attrs.as_ref().clone()
 }
 
-fn decode_routes(attributes: &[u8], asn_length: AsnLength) -> Vec<Update> {
-    let length = u16::try_from(attributes.len()).unwrap().to_be_bytes();
-    let update = [&[0, 0][..], &length, attributes, &[24, 192, 0, 2]].concat();
-    let update = parse_bgp_update_message(Bytes::from(update), false, &asn_length).unwrap();
+fn decode_raw_update(
+    withdrawn: &[u8],
+    attributes: &[u8],
+    announced: &[u8],
+    add_path: bool,
+    asn_length: AsnLength,
+) -> Option<Vec<Update>> {
+    let w_len = u16::try_from(withdrawn.len()).unwrap().to_be_bytes();
+    let a_len = u16::try_from(attributes.len()).unwrap().to_be_bytes();
+    let update = [&w_len[..], withdrawn, &a_len[..], attributes, announced].concat();
+    let update = parse_bgp_update_message(Bytes::from(update), add_path, &asn_length).unwrap();
     let peer = Ipv4Addr::new(198, 51, 100, 1);
     decode_updates(
         RouteMonitoring {
@@ -43,7 +50,10 @@ fn decode_routes(attributes: &[u8], asn_length: AsnLength) -> Vec<Update> {
             is_adj_rib_out: false,
         },
     )
-    .unwrap()
+}
+
+fn decode_routes(attributes: &[u8], asn_length: AsnLength) -> Vec<Update> {
+    decode_raw_update(&[], attributes, &[24, 192, 0, 2], false, asn_length).unwrap()
 }
 
 #[test]
@@ -119,4 +129,87 @@ fn a_two_octet_session_reports_the_real_four_octet_as_path() {
     let decoded = decode(&attributes, AsnLength::Bits16);
 
     assert_eq!(decoded.as_path, vec![64500, 4_200_000_001]);
+}
+
+#[test]
+fn decode_updates_rejects_malformed_mp_reach_next_hop() {
+    let v4_nh = [192, 0, 2, 9];
+    let v6_nh = [0x20, 1, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+    let vpn_nh = [&[0u8; 8][..], &v6_nh].concat();
+    let v6_nlri = [32, 0x20, 1, 0x0d, 0xb8];
+
+    for nh in [&[][..], &v4_nh[..], &vpn_nh[..]] {
+        let mut reach = vec![0, 2, 1, nh.len() as u8];
+        reach.extend_from_slice(nh);
+        reach.push(0);
+        reach.extend_from_slice(&v6_nlri);
+        let attrs = attribute(0x80, 14, &reach);
+        assert!(decode_raw_update(&[], &attrs, &[], false, AsnLength::Bits32).is_none());
+    }
+}
+
+#[test]
+fn decode_updates_ignores_overlapping_withdrawals_across_carriers() {
+    let v4_id7_dirty = [0, 0, 0, 7, 20, 10, 0, 15];
+    let v4_id7_clean = [0, 0, 0, 7, 20, 10, 0, 0];
+    let v4_id8_clean = [0, 0, 0, 8, 20, 10, 0, 0];
+
+    let classic = decode_raw_update(
+        &[v4_id7_clean, v4_id8_clean].concat(),
+        &[],
+        &v4_id7_dirty,
+        true,
+        AsnLength::Bits32,
+    )
+    .unwrap();
+    assert_eq!(classic.len(), 2);
+    assert_eq!(
+        classic
+            .iter()
+            .map(|u| (u.prefix_addr, u.prefix_len, u.path_id, u.announced))
+            .collect::<Vec<_>>(),
+        vec![
+            ("::ffff:10.0.0.0".parse().unwrap(), 20, Some(7), true),
+            ("::ffff:10.0.0.0".parse().unwrap(), 20, Some(8), false),
+        ]
+    );
+
+    let v6_nh = [0x20, 1, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+    let v6_id7_dirty = [0, 0, 0, 7, 44, 0x20, 0x01, 0x0d, 0xb8, 0x00, 0x0f];
+    let v6_id7_clean = [0, 0, 0, 7, 44, 0x20, 0x01, 0x0d, 0xb8, 0x00, 0x00];
+    let mut reach = vec![0, 2, 1, 16];
+    reach.extend_from_slice(&v6_nh);
+    reach.push(0);
+    reach.extend_from_slice(&v6_id7_dirty);
+    let mut unreach_unicast = vec![0, 2, 1];
+    unreach_unicast.extend_from_slice(&v6_id7_clean);
+    let attrs = [
+        attribute(0x80, 14, &reach),
+        attribute(0x80, 15, &unreach_unicast),
+    ]
+    .concat();
+    let mp_same = decode_raw_update(&[], &attrs, &[], true, AsnLength::Bits32).unwrap();
+    assert_eq!(mp_same.len(), 1);
+    assert_eq!(
+        (
+            mp_same[0].prefix_addr,
+            mp_same[0].prefix_len,
+            mp_same[0].path_id,
+            mp_same[0].announced
+        ),
+        ("2001:db8::".parse().unwrap(), 44, Some(7), true)
+    );
+
+    let mut unreach_multicast = vec![0, 2, 2];
+    unreach_multicast.extend_from_slice(&v6_id7_clean);
+    let attrs = [
+        attribute(0x80, 14, &reach),
+        attribute(0x80, 15, &unreach_multicast),
+    ]
+    .concat();
+    let mp_diff_safi = decode_raw_update(&[], &attrs, &[], true, AsnLength::Bits32).unwrap();
+    assert_eq!(mp_diff_safi.len(), 2);
+    assert_eq!(mp_diff_safi[0].address_family(), (2, 1));
+    assert_eq!(mp_diff_safi[1].address_family(), (2, 2));
+    assert!(mp_diff_safi[0].announced && !mp_diff_safi[1].announced);
 }

@@ -158,9 +158,9 @@ impl Update {
         )
     }
 
-    /// Generate a partition key for streaming pipelines based on router and peer
-    /// This ensures all updates for the same router/peer combination
-    /// are routed to the same partition for ordered processing
+    /// Group updates by router and peer addresses for partitioning.
+    /// Peers in different VRFs can share this key. Use [`Self::peer_key`]
+    /// to distinguish them within a router.
     pub fn partition_key(&self) -> String {
         format!("{}:{}", self.router_addr, self.peer_addr)
     }

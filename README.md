@@ -137,9 +137,13 @@ pass Peer Up (including both OPENs), Peer Down and Termination to
 `RouteSession::observe` in arrival order. Use `RouteSession::decode` for
 Route Monitoring frames.
 
-Use `peerType` and `peerDistinguisher` with the peer address, ASN and
-BGP ID when matching announcements to withdrawals. Two routing instances
-on one router can reuse a peer address, prefix and path identifier.
+Within each router, identify a peer by `peerType`, `peerDistinguisher`,
+peer address, ASN and BGP ID. Two routing instances can reuse the same
+peer address, prefix and path identifier. Match withdrawals to announcements
+by peer, `isPostPolicy`, `isAdjRibOut`, AFI/SAFI, network and optional path ID.
+Use the subject's AFI/SAFI or read the MP_REACH fields for announcements
+and the MP_UNREACH fields for withdrawals. Classic IPv4 unicast uses
+`1_1` and omits both sets of MP fields.
 
 Curation tracks the address family and optional path identifier for each
 route and preserves both in snapshots and synthetic withdrawals. Each

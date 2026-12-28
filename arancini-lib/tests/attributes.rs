@@ -48,8 +48,8 @@ fn decode_routes(attributes: &[u8], asn_length: AsnLength) -> Vec<Update> {
 fn mp_reach_next_hop_belongs_to_the_ipv6_announcement() {
     // RFC 4760 MP_REACH_NLRI with a 16-byte next hop and 2001:db8::/32.
     let reach = [
-        0, 2, 1, 16, 0x20, 1, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 32, 0x20, 1,
-        0x0d, 0xb8,
+        0, 2, 1, 16, 0x20, 1, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 32, 0x20, 1, 0x0d,
+        0xb8,
     ];
     let attributes = [
         attribute(0x80, 14, &reach),

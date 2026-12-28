@@ -113,6 +113,25 @@ integration/bench/risotto-vs-arancini-bird-saturating-report.md
 
 Use the report to capture current throughput and latency numbers for your target profile and host.
 
+## Route update format
+
+Each message on `arancini.updates.<router>.<peer-asn>.<afi>_<safi>` carries
+one unpacked, stream-framed [Cap'n Proto Update](arancini/schemas/update.capnp).
+Router, peer and prefix addresses use 16 bytes, with IPv4 mapped to IPv6.
+A missing next hop has a null data pointer. A missing router timestamp stays
+zero in `timeBmpHeaderNs` even when the receiver uses `timeReceivedNs` to
+order events.
+
+Read each optional scalar only when its corresponding `has...` bit is set.
+For example, `hasMultiExitDisc = true` with `multiExitDisc = 0` is an explicit
+MED of zero. The aggregation AS and BGP identifier have separate presence
+bits. Enable the matching producer and reader together. A frame produced
+without presence bits cannot distinguish an omitted attribute from zero.
+
+Run `cargo test --locked -p arancini --test route` to exercise the wire
+contract and `cargo bench --locked -p arancini --bench encode_update` to
+compare owned frames and buffer reuse across different path lengths.
+
 ## NATS JetStream mTLS
 
 The standalone Arancini collector supports TLS and PEM-based mutual TLS for

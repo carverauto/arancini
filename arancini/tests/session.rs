@@ -1,0 +1,225 @@
+mod frames;
+
+use arancini_lib::session::RouteSession;
+use arancini_lib::update::{Update, decode_updates, new_metadata};
+use bgpkit_parser::bmp::messages::BmpMessageBody;
+use bytes::Bytes;
+use frames::*;
+use hegel::{TestCase, generators as gs};
+
+fn routes(session: &mut RouteSession, mut frame: Bytes) -> Vec<Update> {
+    let msg = session.decode(&mut frame).unwrap();
+    assert!(frame.is_empty());
+    let metadata = new_metadata("192.0.2.3:11019".parse().unwrap(), &msg).unwrap();
+    let BmpMessageBody::RouteMonitoring(body) = msg.message_body else {
+        panic!("expected UPDATE")
+    };
+    decode_updates(body, metadata).unwrap()
+}
+
+fn session(family: u8) -> RouteSession {
+    let mut session = RouteSession::default();
+    // The router can receive and its monitored peer can send in this family.
+    session.decode(&mut peer_up(family, 1, 2)).unwrap();
+    session
+}
+
+#[test]
+fn valid_but_ambiguous_classic_and_mp_announcements_and_withdrawals() {
+    let v6 = 0x8000_0001;
+    let v4 = 0x1800_0001;
+    for withdraw in [false, true] {
+        let mp = ipv6(Some(v6), withdraw);
+        let bytes = update(0, &[], &mp, withdraw);
+        let mut s = session(2);
+        let route = routes(&mut s, bytes);
+        assert_eq!(route.len(), 1);
+        assert_eq!(
+            route[0].prefix_addr,
+            "2001:db8:1::".parse::<std::net::IpAddr>().unwrap()
+        );
+        assert_eq!(
+            (route[0].prefix_len, route[0].path_id, route[0].announced),
+            (96, Some(v6), !withdraw)
+        );
+        // The same bytes in the opposite direction are an ordinary /128.
+        let other = routes(&mut s, update(0x10, &[], &mp, withdraw));
+        assert_eq!((other[0].prefix_len, other[0].path_id), (128, None));
+
+        let mut s = session(1);
+        let route = routes(&mut s, update(0, &ipv4(Some(v4)), &[], withdraw));
+        assert_eq!(route.len(), 1);
+        assert_eq!(route[0].path_id, Some(v4));
+        assert_eq!(route[0].announced, !withdraw);
+        let other = routes(&mut s, update(0x10, &ipv4(Some(v4)), &[], withdraw));
+        assert_eq!(other.len(), 2);
+        assert!(other.iter().all(|u| u.path_id.is_none()));
+    }
+}
+
+#[test]
+fn direction_replacement_and_peer_down_drop_prior_capabilities() {
+    let mp = ipv6(Some(0x8000_0001), false);
+    let mut s = session(2);
+    let outbound = update(0x10, &[], &mp, false);
+    s.decode(&mut peer_up(2, 2, 1)).unwrap();
+    assert_eq!(
+        routes(&mut s, outbound.clone())[0].path_id,
+        Some(0x8000_0001)
+    );
+    assert_eq!(routes(&mut s, update(0, &[], &mp, false))[0].path_id, None);
+    s.decode(&mut peer_up(2, 2, 0)).unwrap();
+    assert_eq!(routes(&mut s, outbound.clone())[0].path_id, None);
+    s.decode(&mut peer_up(2, 2, 1)).unwrap();
+    s.decode(&mut frame(2, 0, &[4])).unwrap();
+    assert_eq!(routes(&mut s, outbound)[0].path_id, None);
+}
+
+#[hegel::test]
+fn family_specific_add_path_survives_mixed_updates(tc: TestCase) {
+    let id = tc.draw(gs::integers::<u32>());
+    for (family, classic, multi) in [(1, Some(id), None), (2, None, Some(id))] {
+        let mut s = session(family);
+        for withdraw in [false, true] {
+            let list = routes(
+                &mut s,
+                update(0, &ipv4(classic), &ipv6(multi, withdraw), withdraw),
+            );
+            assert_eq!(list.len(), 2);
+            assert_eq!(list[0].address_family(), (1, 1));
+            assert_eq!(list[1].address_family(), (2, 1));
+            assert_eq!((list[0].prefix_len, list[0].path_id), (24, classic));
+            assert_eq!((list[1].prefix_len, list[1].path_id), (96, multi));
+            assert!(list.iter().all(|u| u.announced != withdraw));
+        }
+    }
+}
+
+#[test]
+fn malformed_multiprotocol_framing_is_never_silently_dropped() {
+    for withdraw in [false, true] {
+        let mut mp = ipv6(Some(0xf000_0001), withdraw);
+        let mut s = RouteSession::default();
+        let route = routes(&mut s, update(0, &[], &mp, withdraw));
+        assert_eq!(route.len(), 1);
+        assert_eq!(route[0].path_id, Some(0xf000_0001));
+        mp.pop();
+        mp[2] -= 1;
+        assert!(s.decode(&mut update(0, &[], &mp, withdraw)).is_err());
+        assert!(
+            session(2)
+                .decode(&mut update(0, &[], &mp, withdraw))
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn known_default_route_remains_ordinary_even_if_it_looks_like_a_path() {
+    let mut s = session(2);
+    let ordinary = [0, 24, 192, 0, 2, 0];
+    let list = routes(&mut s, update(0, &ordinary, &[], false));
+    assert_eq!(list.len(), 3);
+    assert!(list.iter().all(|u| u.path_id.is_none()));
+}
+
+#[test]
+fn negotiated_plain_multiprotocol_default_routes_are_not_guessed_as_add_path() {
+    let mut s = session(1);
+    for withdraw in [false, true] {
+        let mut mp = ipv6(None, withdraw);
+        mp.truncate(mp.len() - 13);
+        mp.extend_from_slice(&[0, 24, 0x20, 1, 8, 0]);
+        mp[2] = (mp.len() - 3) as u8;
+        let list = routes(&mut s, update(0, &[], &mp, withdraw));
+        assert_eq!(list.len(), 3);
+        assert_eq!(
+            list.iter().map(|u| u.prefix_len).collect::<Vec<_>>(),
+            [0, 24, 0]
+        );
+        assert!(list.iter().all(|u| u.path_id.is_none()));
+    }
+}
+
+#[test]
+fn synthetic_updates_use_the_correct_family_for_mapped_ipv6_networks_and_multicast() {
+    use arancini_lib::state::synthesize_withdraw_update;
+    use arancini_lib::state_store::{memory::MemoryStore, store::StateStore};
+    let mut s = session(2);
+    let mut mp = ipv6(Some(0), false);
+    let n = mp.len();
+    mp[n - 12..].copy_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff]);
+    let packet = update(0, &[], &mp, false);
+    let metadata = new_metadata(
+        "192.0.2.3:11019".parse().unwrap(),
+        &s.decode(&mut packet.clone()).unwrap(),
+    )
+    .unwrap();
+    let mut list = routes(&mut s, packet);
+    let mapped = list.pop().unwrap();
+    assert_eq!(mapped.prefix_len, 96);
+    assert_eq!(mapped.address_family(), (2, 1));
+    assert_eq!(mapped.path_id, Some(0));
+    let mut multicast = mapped.clone();
+    std::sync::Arc::make_mut(&mut multicast.attrs).mp_reach_safi = Some(2);
+    let mut store = MemoryStore::new();
+    let (router, peer) = (mapped.router_addr, mapped.peer_addr);
+    for route in [mapped, multicast] {
+        assert!(store.update(&router, &peer, &route));
+    }
+    let tracked = store.get_updates_by_peer(&router, &peer);
+    assert_eq!(tracked.len(), 2);
+    for prefix in tracked {
+        let withdrawal = synthesize_withdraw_update(&prefix, metadata.clone());
+        assert_eq!(withdrawal.address_family(), prefix.family);
+        assert_eq!(withdrawal.path_id, Some(0));
+        assert!(store.update(&router, &peer, &withdrawal));
+    }
+    assert!(store.get_updates_by_peer(&router, &peer).is_empty());
+}
+
+#[tokio::test]
+async fn processor_tracks_path_zero_and_withdraws_only_its_surviving_sibling() {
+    use arancini_lib::{process_bmp_message, state::new_state, state_store::memory::MemoryStore};
+    let mut session = RouteSession::default();
+    let state = new_state(MemoryStore::new());
+    let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+    let router = "192.0.2.3:11019".parse().unwrap();
+    let first = ipv6(Some(0), false);
+    for mut frame in [
+        peer_up(2, 1, 2),
+        update(0, &[], &first, false),
+        update(0, &[], &first, false),
+        update(0, &[], &ipv6(Some(0x8000_0001), false), false),
+        update(0, &[], &ipv6(Some(0), true), true),
+        update(0, &[], &ipv6(Some(0), true), true),
+        frame(2, 0, &[4]),
+    ] {
+        process_bmp_message(
+            Some(state.clone()),
+            tx.clone(),
+            router,
+            &mut session,
+            &mut frame,
+        )
+        .await
+        .unwrap();
+    }
+    for (id, announced, synthetic) in [
+        (0, true, false),
+        (0x8000_0001, true, false),
+        (0, false, false),
+        (0x8000_0001, false, true),
+    ] {
+        let route = rx.try_recv().unwrap();
+        assert_eq!(
+            (route.path_id, route.announced, route.synthetic),
+            (Some(id), announced, synthetic)
+        );
+        assert_eq!(route.address_family(), (2, 1));
+    }
+    assert!(matches!(
+        rx.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+    ));
+}

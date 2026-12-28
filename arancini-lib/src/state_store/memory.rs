@@ -104,24 +104,21 @@ impl Router {
 
         let now: i64 = chrono::Utc::now().timestamp_millis();
         let timed_prefix = TimedPrefix {
-            prefix_addr: update.prefix_addr,
+            prefix_addr: map_to_ipv6(update.prefix_addr),
             prefix_len: update.prefix_len,
+            path_id: update.path_id,
+            family: update.address_family(),
             is_post_policy: update.is_post_policy,
             is_adj_rib_out: update.is_adj_rib_out,
             timestamp: now,
         };
 
-        // Will emit the update only if (1) announced + not present or (2) withdrawn + present
-        // Which is a XOR operation
-        let emit = update.announced ^ peer.updates.contains(&timed_prefix);
-
+        // Replace also refreshes the timestamp. Both operations tell us if
+        // the route changed membership in a single hash table lookup.
         if update.announced {
-            // Announced prefix: add the update or overwrite it if present
-            peer.updates.replace(timed_prefix);
+            peer.updates.replace(timed_prefix).is_none()
         } else {
-            // Withdrawn prefix: remove the update if present
-            peer.updates.remove(&timed_prefix);
+            peer.updates.remove(&timed_prefix)
         }
-        emit
     }
 }

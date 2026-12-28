@@ -14,6 +14,7 @@ pub fn route(path_length: usize) -> Update {
         peer_asn: 64512,
         prefix_addr: Ipv4Addr::new(203, 0, 113, 0).into(),
         prefix_len: 24,
+        path_id: None,
         is_post_policy: true,
         is_adj_rib_out: false,
         announced: true,

@@ -120,7 +120,19 @@ Each NATS message carries one unpacked, stream-framed
 `arancini.updates.<router>.<peer-asn>.<afi>_<safi>`.
 Router, peer, prefix and next-hop addresses use 16 bytes, with IPv4 mapped
 to IPv6. A missing next hop has a null data pointer. An explicit `::` has
-16 zero bytes.
+16 zero bytes. An IPv6 network with a mapped-looking address and a prefix
+length greater than 32 stays IPv6.
+
+Read `pathId` only when `hasPathId` is set. Zero is a valid identifier.
+Keep a `RouteSession` for each BMP connection and pass it to
+`process_bmp_message`. It remembers the ADD-PATH families negotiated by
+both OPENs for each direction. Without a Peer Up, a collector can retry
+invalid ordinary routes with ADD-PATH framing, but ambiguous valid bytes
+need the OPENs. Send a Peer Up before routing updates on a new session.
+
+Route snapshots now use the `v2` namespace for local files and NATS
+objects. A fresh table is built from the incoming routes. Older snapshots
+lack path identifiers and cannot be used to generate withdrawals.
 
 Synthetic withdrawals set `synthetic = true` and `announced = false`.
 They carry the triggering BMP message's timestamp in `timeBmpHeaderNs`.

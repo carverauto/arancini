@@ -37,6 +37,10 @@ pub fn serialize_update_into(update: &Update, output: &mut Vec<u8>) {
         u.set_peer_asn(update.peer_asn);
         u.set_prefix_addr(&prefix_addr);
         u.set_prefix_len(update.prefix_len);
+        if let Some(id) = update.path_id {
+            u.set_has_path_id(true);
+            u.set_path_id(id);
+        }
         u.set_is_post_policy(update.is_post_policy);
         u.set_is_adj_rib_out(update.is_adj_rib_out);
         u.set_announced(update.announced);

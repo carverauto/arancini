@@ -125,15 +125,15 @@ impl AsyncRead for BytesAsyncReader {
 }
 
 fn worker_snapshot_path(base_path: &str, worker_id: usize) -> String {
-    format!("{}.worker-{}.bin", base_path, worker_id)
+    format!("{}.v2.worker-{}.bin", base_path, worker_id)
 }
 
 fn worker_snapshot_manifest_key(worker_id: usize) -> String {
-    format!("worker-{}", worker_id)
+    format!("v2-worker-{}", worker_id)
 }
 
 fn worker_snapshot_object_name(worker_id: usize) -> String {
-    format!("worker-{}-latest", worker_id)
+    format!("v2-worker-{}-latest", worker_id)
 }
 
 fn install_restored_store(

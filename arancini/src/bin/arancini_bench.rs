@@ -125,6 +125,7 @@ fn sample_update(
         peer_asn: 64512 + worker as u32,
         prefix_addr: map_to_ipv6(prefix),
         prefix_len: 24,
+        path_id: None,
         is_post_policy: false,
         is_adj_rib_out: false,
         announced,

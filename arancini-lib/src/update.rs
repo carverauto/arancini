@@ -28,6 +28,8 @@ pub struct Update {
     pub peer_asn: u32,
     pub prefix_addr: IpAddr,
     pub prefix_len: u8,
+    /// RFC 7911 path identifier. Zero is distinct from an ordinary route.
+    pub path_id: Option<u32>,
     pub is_post_policy: bool,
     pub is_adj_rib_out: bool,
     pub announced: bool,
@@ -67,6 +69,18 @@ impl UpdateAttributes {
 }
 
 impl Update {
+    /// The same family identifies the tracked route and the NATS subject.
+    /// A mapped-looking IPv6 network of length 96 or longer is still IPv6.
+    pub fn address_family(&self) -> (u16, u8) {
+        let (afi, safi) = if self.announced {
+            (self.attrs.mp_reach_afi, self.attrs.mp_reach_safi)
+        } else {
+            (self.attrs.mp_unreach_afi, self.attrs.mp_unreach_safi)
+        };
+        let ipv4 = self.prefix_len <= 32 && self.prefix_addr.to_canonical().is_ipv4();
+        (afi.unwrap_or(if ipv4 { 1 } else { 2 }), safi.unwrap_or(1))
+    }
+
     /// Generate a partition key for streaming pipelines based on router and peer
     /// This ensures all updates for the same router/peer combination
     /// are routed to the same partition for ordered processing
@@ -134,18 +148,10 @@ pub fn decode_updates(message: RouteMonitoring, metadata: UpdateMetadata) -> Opt
         large_communities: extract_large_communities(&communities),
         originator_id: attributes.origin_id().map(u32::from),
         cluster_list: attributes.clusters().map_or_else(Vec::new, |c| c.to_vec()),
-        mp_reach_afi: reach.map(|nlri| u16::from(nlri.afi)),
-        mp_reach_safi: reach.map(|nlri| match nlri.safi {
-            bgpkit_parser::models::Safi::Unicast => 1u8,
-            bgpkit_parser::models::Safi::Multicast => 2u8,
-            _ => 0u8,
-        }),
-        mp_unreach_afi: unreach.map(|nlri| u16::from(nlri.afi)),
-        mp_unreach_safi: unreach.map(|nlri| match nlri.safi {
-            bgpkit_parser::models::Safi::Unicast => 1u8,
-            bgpkit_parser::models::Safi::Multicast => 2u8,
-            _ => 0u8,
-        }),
+        mp_reach_afi: None,
+        mp_reach_safi: None,
+        mp_unreach_afi: None,
+        mp_unreach_safi: None,
     });
 
     // Create base update template to avoid repetition
@@ -165,27 +171,42 @@ pub fn decode_updates(message: RouteMonitoring, metadata: UpdateMetadata) -> Opt
         // These will be overridden per prefix
         prefix_addr: std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
         prefix_len: 0,
+        path_id: None,
         announced: false,
     };
 
-    // Share one attribute set per group. Only mixed updates with distinct
-    // next hops need a copy, and withdrawals never inherit a next hop.
+    // MP attributes belong to the NLRI in that carrier. Classic routes
+    // sharing the UPDATE must keep their own family and next hop.
     let mut updates = Vec::with_capacity(count);
-    for (prefixes, announced, hop) in [
-        (bgp_update.announced_prefixes.as_slice(), true, next_hop),
-        (bgp_update.withdrawn_prefixes.as_slice(), false, None),
-        (mp_announced, true, mp_hop),
-        (mp_withdrawn, false, None),
+    for (prefixes, announced, hop, mp) in [
+        (
+            bgp_update.announced_prefixes.as_slice(),
+            true,
+            next_hop,
+            None,
+        ),
+        (bgp_update.withdrawn_prefixes.as_slice(), false, None, None),
+        (mp_announced, true, mp_hop, reach),
+        (mp_withdrawn, false, None, unreach),
     ] {
         if prefixes.is_empty() {
             continue;
         }
-        if base_update.attrs.next_hop != hop {
-            Arc::make_mut(&mut base_update.attrs).next_hop = hop;
+        if mp.is_some() || base_update.attrs.next_hop != hop {
+            let attrs = Arc::make_mut(&mut base_update.attrs);
+            attrs.next_hop = hop;
+            let (afi, safi) = mp
+                .map(|nlri| (u16::from(nlri.afi), u8::from(nlri.safi)))
+                .unzip();
+            attrs.mp_reach_afi = afi.filter(|_| announced);
+            attrs.mp_reach_safi = safi.filter(|_| announced);
+            attrs.mp_unreach_afi = afi.filter(|_| !announced);
+            attrs.mp_unreach_safi = safi.filter(|_| !announced);
         }
         updates.extend(prefixes.iter().map(|prefix| Update {
             prefix_addr: map_to_ipv6(prefix.prefix.addr()),
             prefix_len: prefix.prefix.prefix_len(),
+            path_id: prefix.path_id,
             announced,
             ..base_update.clone()
         }));

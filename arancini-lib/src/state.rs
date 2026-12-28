@@ -78,6 +78,8 @@ impl<T: StateStore> State<T> {
 pub struct TimedPrefix {
     pub prefix_addr: IpAddr,
     pub prefix_len: u8,
+    pub path_id: Option<u32>,
+    pub family: (u16, u8),
     pub is_post_policy: bool,
     pub is_adj_rib_out: bool,
     pub timestamp: i64,
@@ -87,6 +89,8 @@ impl PartialEq for TimedPrefix {
     fn eq(&self, other: &Self) -> bool {
         self.prefix_addr == other.prefix_addr
             && self.prefix_len == other.prefix_len
+            && self.path_id == other.path_id
+            && self.family == other.family
             && self.is_post_policy == other.is_post_policy
             && self.is_adj_rib_out == other.is_adj_rib_out
     }
@@ -96,12 +100,19 @@ impl Hash for TimedPrefix {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.prefix_addr.hash(state);
         self.prefix_len.hash(state);
+        self.path_id.hash(state);
+        self.family.hash(state);
         self.is_post_policy.hash(state);
         self.is_adj_rib_out.hash(state);
     }
 }
 
 pub fn synthesize_withdraw_update(prefix: &TimedPrefix, metadata: UpdateMetadata) -> Update {
+    let mut attrs = UpdateAttributes::synthetic_withdraw();
+    if prefix.family != (1, 1) {
+        attrs.mp_unreach_afi = Some(prefix.family.0);
+        attrs.mp_unreach_safi = Some(prefix.family.1);
+    }
     Update {
         time_received_ns: Utc::now(),
         time_bmp_header_ns: bmp_header_timestamp(metadata.time_bmp_header_ns),
@@ -112,11 +123,12 @@ pub fn synthesize_withdraw_update(prefix: &TimedPrefix, metadata: UpdateMetadata
         peer_asn: metadata.peer_asn,
         prefix_addr: map_to_ipv6(prefix.prefix_addr),
         prefix_len: prefix.prefix_len,
+        path_id: prefix.path_id,
         is_post_policy: prefix.is_post_policy,
         is_adj_rib_out: prefix.is_adj_rib_out,
         announced: false,
         synthetic: true,
-        attrs: Arc::new(UpdateAttributes::synthetic_withdraw()),
+        attrs: Arc::new(attrs),
     }
 }
 
@@ -305,6 +317,7 @@ mod tests {
             peer_asn: 64512,
             prefix_addr: map_to_ipv6(prefix),
             prefix_len: 24,
+            path_id: None,
             is_post_policy: false,
             is_adj_rib_out: false,
             announced,

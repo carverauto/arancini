@@ -1,6 +1,6 @@
 use anyhow::Result;
-use arancini_lib::processor::decode_bmp_message;
 use arancini_lib::sender::UpdateSender;
+use arancini_lib::session::RouteSession;
 use arancini_lib::state::{State, synthesize_withdraw_update};
 use arancini_lib::state_store::memory::MemoryStore;
 use arancini_lib::state_store::store::StateStore;
@@ -386,6 +386,7 @@ async fn handle_connection<S: UpdateSender>(
     shard: Option<WorkerShardState>,
 ) -> Result<()> {
     owner_guard.assert_owner()?;
+    let mut session = RouteSession::default();
     let mut alloc_stats = IngestAllocationStats::default();
     let mut slots = FixedSlotRing::new(
         cfg.arancini_fixed_slot_count,
@@ -443,9 +444,15 @@ async fn handle_connection<S: UpdateSender>(
                 socket, packet_length
             );
             let mut bytes = frame_buffer.split_to(packet_length).freeze();
-            if let Err(err) =
-                process_bmp_message_shard(shard.clone(), tx.clone(), worker_id, socket, &mut bytes)
-                    .await
+            if let Err(err) = process_bmp_message_shard(
+                shard.clone(),
+                tx.clone(),
+                worker_id,
+                socket,
+                &mut session,
+                &mut bytes,
+            )
+            .await
             {
                 if err.to_string().contains("failed to parse BMP message") {
                     counter!("risotto_bmp_parse_errors_total").increment(1);

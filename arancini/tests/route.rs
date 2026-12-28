@@ -27,6 +27,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 #[hegel::test]
 fn optional_attributes_round_trip_independently(tc: TestCase) {
     let mut update = common::route(0);
+    update.path_id = tc.draw(gs::optional(gs::integers()));
     let attrs = Arc::make_mut(&mut update.attrs);
     let next_hop = tc.draw(gs::optional(gs::sampled_from(&[
         (
@@ -55,6 +56,7 @@ fn optional_attributes_round_trip_independently(tc: TestCase) {
     let message = read_message_from_flat_slice_no_alloc(&mut bytes, Default::default()).unwrap();
     assert!(bytes.is_empty());
     let u = message.get_root::<update_capnp::update::Reader>().unwrap();
+    assert_eq!(u.get_has_path_id().then(|| u.get_path_id()), update.path_id);
     let a = &update.attrs;
     assert_eq!(u.get_time_bmp_header_ns(), 0);
     assert_eq!(u.get_time_received_ns(), 1_700_000_000_000_000_123);
@@ -139,6 +141,8 @@ fn a_long_path_followed_by_a_withdrawal_reuses_the_output_without_trailing_segme
     let prefix = TimedPrefix {
         prefix_addr: update.prefix_addr,
         prefix_len: update.prefix_len,
+        path_id: update.path_id,
+        family: update.address_family(),
         is_post_policy: update.is_post_policy,
         is_adj_rib_out: update.is_adj_rib_out,
         timestamp: 0,
@@ -193,4 +197,57 @@ fn a_long_path_followed_by_a_withdrawal_reuses_the_output_without_trailing_segme
     assert!(u.get_synthetic());
     assert!(!u.get_announced());
     assert_eq!(u.get_time_bmp_header_ns(), 1_700_000_000_123_000_000);
+}
+
+#[hegel::test]
+fn paths_survive_restore_and_withdraw_independently(tc: TestCase) {
+    use arancini_lib::state_store::{memory::MemoryStore, store::StateStore};
+    use std::collections::HashSet;
+    let mut route = common::route(2);
+    let (router, peer) = (route.router_addr, route.peer_addr);
+    let mut memory = MemoryStore::new();
+    let mut ids = HashSet::from([None, Some(0), Some(u32::MAX)]);
+    ids.extend(
+        tc.draw(gs::vecs(gs::integers::<u32>()).max_size(32))
+            .into_iter()
+            .map(Some),
+    );
+    for &path in &ids {
+        route.path_id = path;
+        assert!(memory.update(&router, &peer, &route));
+        assert!(!memory.update(&router, &peer, &route));
+    }
+    let buf = postcard::to_allocvec(&memory).unwrap();
+    let mut restored: MemoryStore = postcard::from_bytes(&buf).unwrap();
+    route.path_id = Some(0);
+    route.announced = false;
+    assert!(restored.update(&router, &peer, &route));
+    assert!(!restored.update(&router, &peer, &route));
+    ids.remove(&Some(0));
+    let metadata = UpdateMetadata {
+        time_bmp_header_ns: 0,
+        router_socket: SocketAddr::new(router, route.router_port),
+        peer_addr: peer,
+        peer_bgp_id: route.peer_bgp_id,
+        peer_asn: route.peer_asn,
+        is_post_policy: route.is_post_policy,
+        is_adj_rib_out: route.is_adj_rib_out,
+    };
+    let remaining = restored.get_updates_by_peer(&router, &peer);
+    assert_eq!(remaining.len(), ids.len());
+    let mut encoded = Vec::new();
+    for prefix in remaining {
+        let withdrawal = synthesize_withdraw_update(&prefix, metadata.clone());
+        assert!(withdrawal.synthetic && !withdrawal.announced);
+        assert_eq!(withdrawal.path_id, prefix.path_id);
+        serialize_update_into(&withdrawal, &mut encoded);
+        let mut bytes = encoded.as_slice();
+        let message =
+            read_message_from_flat_slice_no_alloc(&mut bytes, Default::default()).unwrap();
+        let update = message.get_root::<update_capnp::update::Reader>().unwrap();
+        assert!(ids.remove(&update.get_has_path_id().then(|| update.get_path_id())));
+        assert!(restored.update(&router, &peer, &withdrawal));
+    }
+    assert!(ids.is_empty());
+    assert!(restored.get_updates_by_peer(&router, &peer).is_empty());
 }

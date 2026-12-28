@@ -4,9 +4,9 @@ use arancini_lib::update::Update;
 use async_nats::jetstream;
 use crossfire::mpsc;
 use crossfire::{AsyncRxTrait, AsyncTxTrait};
-use futures::FutureExt;
 use futures::stream::{FuturesUnordered, StreamExt};
 use metrics::{counter, gauge, histogram};
+use std::fmt::Write;
 use std::future::Future;
 use std::net::IpAddr;
 use std::pin::Pin;
@@ -21,7 +21,6 @@ use crate::serializer::serialize_update;
 type BridgeFlavor = mpsc::Array<Update>;
 type BridgeTx = crossfire::MAsyncTx<BridgeFlavor>;
 type BridgeRx = crossfire::AsyncRx<BridgeFlavor>;
-type AckWaiter = Pin<Box<dyn Future<Output = (Instant, Result<()>)> + Send>>;
 
 #[derive(Clone)]
 pub(crate) struct BridgeSender {
@@ -85,90 +84,71 @@ pub(crate) async fn sidecar_forwarder(rx: BridgeRx, tx: Sender<Update>) -> Resul
 }
 
 fn nats_subject_for_update(base_subject: &str, update: &Update) -> String {
-    let router_ip = router_ip_subject_token(update.router_addr);
-    let afi_safi = afi_safi_subject_token(update);
-    format!(
-        "{}.{}.{}.{}",
-        base_subject, router_ip, update.peer_asn, afi_safi
-    )
-}
-
-fn router_ip_subject_token(ip: IpAddr) -> String {
-    match ip {
+    let (afi, safi) = update.address_family();
+    let mut subject = String::with_capacity(base_subject.len() + 64);
+    subject.push_str(base_subject);
+    match update.router_addr.to_canonical() {
         IpAddr::V4(v4) => {
             let [a, b, c, d] = v4.octets();
-            format!("v4_{}_{}_{}_{}", a, b, c, d)
+            write!(subject, ".v4_{a}_{b}_{c}_{d}").expect("write to string");
         }
         IpAddr::V6(v6) => {
-            if let Some(v4_mapped) = v6.to_ipv4_mapped() {
-                return router_ip_subject_token(IpAddr::V4(v4_mapped));
+            subject.push_str(".v6");
+            for segment in v6.segments() {
+                write!(subject, "_{segment:x}").expect("write to string");
             }
-
-            let segments = v6.segments();
-            format!(
-                "v6_{:x}_{:x}_{:x}_{:x}_{:x}_{:x}_{:x}_{:x}",
-                segments[0],
-                segments[1],
-                segments[2],
-                segments[3],
-                segments[4],
-                segments[5],
-                segments[6],
-                segments[7]
-            )
         }
     }
+    write!(subject, ".{}.{afi}_{safi}", update.peer_asn).expect("write to string");
+    subject
 }
 
-fn afi_safi_subject_token(update: &Update) -> String {
-    let (afi, safi) = if update.announced {
-        (update.attrs.mp_reach_afi, update.attrs.mp_reach_safi)
-    } else {
-        (update.attrs.mp_unreach_afi, update.attrs.mp_unreach_safi)
-    };
+fn record_ack((start, result): (Instant, Result<()>), pending: usize) {
+    match result {
+        Ok(()) => {
+            counter!("risotto_arancini_nats_ack_success_total").increment(1);
+            histogram!("risotto_arancini_nats_ack_lag_seconds")
+                .record(start.elapsed().as_secs_f64());
+        }
+        Err(err) => {
+            counter!("risotto_arancini_nats_ack_failure_total").increment(1);
+            error!("JetStream ACK failed: {}", err);
+        }
+    }
+    gauge!("risotto_arancini_nats_ack_inflight").set(pending as f64);
+}
 
-    let afi = afi.unwrap_or(match update.prefix_addr {
-        IpAddr::V4(_) => 1u16,
-        IpAddr::V6(_) => 2u16,
-    });
-    let safi = safi.unwrap_or(1u8);
-
-    format!("{}_{}", afi, safi)
+// Keep the same receive future alive across acknowledgements. A quiet
+// producer must not delay the last PubAck or hide its failure.
+async fn next_update<F: Future<Output = (Instant, Result<()>)>>(
+    rx: &BridgeRx,
+    pending: &mut FuturesUnordered<F>,
+    limit: std::num::NonZeroUsize,
+) -> Option<Update> {
+    let recv = rx.recv();
+    tokio::pin!(recv);
+    loop {
+        tokio::select! {
+            biased;
+            Some(ack)=pending.next(), if !pending.is_empty()=>{
+                record_ack(ack,pending.len());
+            }
+            update=&mut recv, if pending.len()<limit.get()=>return update.ok(),
+        }
+    }
 }
 
 async fn nats_sidecar_publisher(rx: BridgeRx, cfg: NatsConfig) -> Result<()> {
     let client = crate::nats::connect(&cfg).await?;
     let jetstream = jetstream::new(client);
-    let mut in_flight_acks: FuturesUnordered<AckWaiter> = FuturesUnordered::new();
+    let mut in_flight_acks = FuturesUnordered::new();
 
     debug!(
         "starting arancini NATS sidecar publisher to {} subject {}",
         cfg.server, cfg.subject
     );
 
-    loop {
-        while let Some((enqueued_at, ack_result)) = in_flight_acks.next().now_or_never().flatten() {
-            match ack_result {
-                Ok(_) => {
-                    counter!("risotto_arancini_nats_ack_success_total").increment(1);
-                    histogram!("risotto_arancini_nats_ack_lag_seconds")
-                        .record(enqueued_at.elapsed().as_secs_f64());
-                }
-                Err(err) => {
-                    counter!("risotto_arancini_nats_ack_failure_total").increment(1);
-                    error!("JetStream ACK failed: {}", err);
-                }
-            }
-            gauge!("risotto_arancini_nats_ack_inflight").set(in_flight_acks.len() as f64);
-        }
-
-        let update = match rx.recv().await {
-            Ok(update) => update,
-            Err(_) => {
-                debug!("arancini bridge receiver closed");
-                break;
-            }
-        };
+    while let Some(update) = next_update(&rx, &mut in_flight_acks, cfg.max_in_flight_acks).await {
         counter!("risotto_arancini_bridge_rx_total").increment(1);
         if let Some(capacity) = rx.capacity() {
             gauge!("risotto_arancini_bridge_queue_fill_ratio")
@@ -180,18 +160,18 @@ async fn nats_sidecar_publisher(rx: BridgeRx, cfg: NatsConfig) -> Result<()> {
         let payload = serialize_update(&update);
         let enqueued_at = Instant::now();
         let publish_start = Instant::now();
-        match jetstream.publish(subject.clone(), payload.into()).await {
+        match jetstream.publish(subject, payload.into()).await {
             Ok(ack) => {
                 counter!("risotto_arancini_nats_publish_enqueued_total").increment(1);
                 histogram!("risotto_arancini_nats_publish_enqueue_latency_seconds")
                     .record(publish_start.elapsed().as_secs_f64());
-                in_flight_acks.push(Box::pin(async move {
+                in_flight_acks.push(async move {
                     let res = ack
                         .await
                         .map(|_| ())
                         .map_err(|err| anyhow::anyhow!("JetStream publish ACK error: {}", err));
                     (enqueued_at, res)
-                }));
+                });
                 gauge!("risotto_arancini_nats_ack_inflight").set(in_flight_acks.len() as f64);
             }
             Err(err) => {
@@ -199,44 +179,15 @@ async fn nats_sidecar_publisher(rx: BridgeRx, cfg: NatsConfig) -> Result<()> {
                 histogram!("risotto_arancini_nats_publish_enqueue_latency_seconds")
                     .record(publish_start.elapsed().as_secs_f64());
                 error!(
-                    "JetStream publish enqueue failed for subject {}: {}",
-                    subject, err
+                    "JetStream publish enqueue failed for router {} peer AS {}: {}",
+                    update.router_addr, update.peer_asn, err
                 );
             }
         }
-
-        while in_flight_acks.len() >= cfg.max_in_flight_acks {
-            if let Some((enqueued_at, ack_result)) = in_flight_acks.next().await {
-                match ack_result {
-                    Ok(_) => {
-                        counter!("risotto_arancini_nats_ack_success_total").increment(1);
-                        histogram!("risotto_arancini_nats_ack_lag_seconds")
-                            .record(enqueued_at.elapsed().as_secs_f64());
-                    }
-                    Err(err) => {
-                        counter!("risotto_arancini_nats_ack_failure_total").increment(1);
-                        error!("JetStream ACK failed while draining inflight: {}", err);
-                    }
-                }
-                gauge!("risotto_arancini_nats_ack_inflight").set(in_flight_acks.len() as f64);
-            }
-        }
     }
-
-    while let Some((enqueued_at, ack_result)) = in_flight_acks.next().await {
-        match ack_result {
-            Ok(_) => {
-                counter!("risotto_arancini_nats_ack_success_total").increment(1);
-                histogram!("risotto_arancini_nats_ack_lag_seconds")
-                    .record(enqueued_at.elapsed().as_secs_f64());
-            }
-            Err(err) => {
-                counter!("risotto_arancini_nats_ack_failure_total").increment(1);
-                error!("JetStream ACK failed during drain: {}", err);
-            }
-        }
+    while let Some(ack) = in_flight_acks.next().await {
+        record_ack(ack, in_flight_acks.len());
     }
-    gauge!("risotto_arancini_nats_ack_inflight").set(0.0);
 
     Ok(())
 }
@@ -313,6 +264,7 @@ mod tests {
             peer_asn: 64512,
             prefix_addr,
             prefix_len: 24,
+            path_id: None,
             is_post_policy: false,
             is_adj_rib_out: false,
             announced,
@@ -431,6 +383,73 @@ mod tests {
         assert!(
             result.is_err(),
             "forwarder should return error when downstream channel is closed"
+        );
+    }
+
+    #[test]
+    fn zero_inflight_limit_is_invalid() {
+        use clap::Parser;
+        assert!(
+            crate::config::Cli::try_parse_from(["arancini", "--nats-max-in-flight-acks", "0"])
+                .is_err()
+        );
+        assert!(
+            crate::config::Cli::try_parse_from(["arancini", "--nats-max-in-flight-acks", "1"])
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn pending_ack_completes_without_another_route() {
+        let (tx, rx) = bounded_channel(2);
+        let (complete, ack) = tokio::sync::oneshot::channel();
+        let (observed, done) = tokio::sync::oneshot::channel();
+        let mut pending = FuturesUnordered::new();
+        pending.push(async move {
+            let result = ack.await.unwrap();
+            observed.send(()).unwrap();
+            (Instant::now(), result)
+        });
+        let next = next_update(&rx, &mut pending, 2.try_into().unwrap());
+        tokio::pin!(next);
+        assert!(next.as_mut().now_or_never().is_none());
+        complete.send(Ok(())).unwrap();
+        assert!(next.as_mut().now_or_never().is_none());
+        assert_eq!(done.now_or_never(), Some(Ok(())));
+        let route = test_update(
+            Ipv4Addr::new(192, 0, 2, 7).into(),
+            Ipv4Addr::new(198, 51, 100, 0).into(),
+            true,
+        );
+        tx.send(route.clone()).await.unwrap();
+        assert_eq!(
+            timeout(Duration::from_secs(1), next).await.unwrap(),
+            Some(route)
+        );
+    }
+
+    #[tokio::test]
+    async fn full_window_waits_for_ack_before_consuming_the_next_route() {
+        let (tx, rx) = bounded_channel(2);
+        let (complete, ack) = tokio::sync::oneshot::channel();
+        let mut pending = FuturesUnordered::new();
+        pending.push(async move { (Instant::now(), ack.await.unwrap()) });
+        let route = test_update(
+            Ipv4Addr::new(192, 0, 2, 7).into(),
+            Ipv4Addr::new(198, 51, 100, 0).into(),
+            true,
+        );
+        tx.send(route.clone()).await.unwrap();
+        let next = next_update(&rx, &mut pending, 1.try_into().unwrap());
+        tokio::pin!(next);
+        assert!(next.as_mut().now_or_never().is_none());
+        assert_eq!(rx.len(), 1);
+        complete
+            .send(Err(anyhow::anyhow!("synthetic rejection")))
+            .unwrap();
+        assert_eq!(
+            timeout(Duration::from_secs(1), next).await.unwrap(),
+            Some(route)
         );
     }
 }

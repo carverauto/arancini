@@ -1,5 +1,6 @@
 pub mod processor;
 pub mod sender;
+pub mod session;
 pub mod state;
 pub mod state_store;
 pub mod update;
@@ -11,24 +12,23 @@ use metrics::counter;
 use std::net::SocketAddr;
 use tracing::{debug, trace};
 
-use crate::processor::{
-    decode_bmp_message, peer_down_notification, peer_up_notification, route_monitoring,
-};
+use crate::processor::{peer_down_notification, peer_up_notification, route_monitoring};
 use crate::sender::UpdateSender;
 use crate::state::AsyncState;
 use crate::state_store::store::StateStore;
 use crate::update::new_metadata;
 
-/// Process a BMP message from raw bytes
-/// This is a convenience wrapper for BMP collectors
+/// Decode and process one BMP frame. The caller owns one RouteSession per
+/// connection even when optional route curation is disabled.
 pub async fn process_bmp_message<T: StateStore, S: UpdateSender>(
     state: Option<AsyncState<T>>,
     tx: S,
     socket: SocketAddr,
+    session: &mut session::RouteSession,
     bytes: &mut Bytes,
 ) -> Result<()> {
     // Parse the BMP message
-    let message = match decode_bmp_message(bytes) {
+    let message = match session.decode(bytes) {
         Ok(message) => message,
         Err(e) => {
             anyhow::bail!("failed to decode BMP message: {}", e);

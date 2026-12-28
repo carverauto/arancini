@@ -166,9 +166,12 @@ pub(super) async fn process_bmp_message_shard<S: UpdateSender>(
     tx: S,
     worker_id: usize,
     socket: SocketAddr,
-    bytes: &mut bytes::Bytes,
+    session: &mut RouteSession,
+    bytes: &mut Bytes,
 ) -> Result<()> {
-    let message = decode_bmp_message(bytes).map_err(|err| anyhow::anyhow!("{}", err))?;
+    let message = session
+        .decode(bytes)
+        .map_err(|err| anyhow::anyhow!("failed to parse BMP message: {err}"))?;
     trace!("{} - {:?}", socket, message);
     let metadata = new_metadata(socket, &message);
 

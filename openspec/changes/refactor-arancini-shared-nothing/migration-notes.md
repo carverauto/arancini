@@ -5,7 +5,12 @@ These notes cover downstream systems that currently consume Risotto Kafka topic 
 
 ## Payload Compatibility
 Before reusing a decoder, check the [route update format](../../../README.md#route-update-format)
-for optional attribute handling and reader compatibility.
+for optional attribute handling and reader compatibility. The Update
+schema carries `pathId` at ordinal 41 and `hasPathId` at ordinal 42.
+Keep a connection-local `RouteSession` for OPEN negotiation. Curation
+includes the route family and optional path identifier in the existing
+prefix key, including saved state and synthetic withdrawals. Start a
+new table under the v2 snapshot names for this format.
 
 ## Routing Model Change
 - Legacy routing:

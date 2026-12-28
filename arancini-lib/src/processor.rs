@@ -1,8 +1,5 @@
 use anyhow::Result;
 use bgpkit_parser::bmp::messages::{PeerDownNotification, PeerUpNotification, RouteMonitoring};
-use bgpkit_parser::parse_bmp_msg;
-use bgpkit_parser::parser::bmp::messages::BmpMessage;
-use bytes::Bytes;
 use metrics::{counter, gauge};
 use rand::RngExt;
 use tracing::{error, trace};
@@ -12,15 +9,6 @@ use crate::state::AsyncState;
 use crate::state::{peer_up_withdraws_handler, process_updates, synthesize_withdraw_update};
 use crate::state_store::store::StateStore;
 use crate::update::{UpdateMetadata, decode_updates};
-
-pub fn decode_bmp_message(bytes: &mut Bytes) -> Result<BmpMessage> {
-    let message = match parse_bmp_msg(bytes) {
-        Ok(message) => message,
-        Err(err) => return Err(anyhow::anyhow!("failed to parse BMP message: {}", err)),
-    };
-
-    Ok(message)
-}
 
 pub async fn peer_up_notification<T: StateStore, S: UpdateSender>(
     state: Option<AsyncState<T>>,
@@ -202,6 +190,7 @@ mod tests {
             peer_asn: metadata.peer_asn,
             prefix_addr: map_to_ipv6(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 0))),
             prefix_len: 24,
+            path_id: None,
             is_post_policy: false,
             is_adj_rib_out: false,
             announced: true,

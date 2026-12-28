@@ -94,6 +94,7 @@ async fn test_route_monitoring() {
             peer_asn: 65000,
             prefix_addr: IpAddr::from_str("::ffff:10.0.1.0").unwrap(),
             prefix_len: 24,
+            path_id: Some(0),
             is_post_policy: false,
             is_adj_rib_out: false,
             announced: true,

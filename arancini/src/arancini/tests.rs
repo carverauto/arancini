@@ -81,6 +81,7 @@ fn insert_announced_prefix(shard: &WorkerShardState, metadata: &UpdateMetadata) 
         peer_asn: metadata.peer_asn,
         prefix_addr: arancini_lib::update::map_to_ipv6(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 0))),
         prefix_len: 24,
+        path_id: None,
         is_post_policy: false,
         is_adj_rib_out: false,
         announced: true,

@@ -123,8 +123,11 @@ fn sample_update(
         peer_addr: map_to_ipv6(peer),
         peer_bgp_id: Ipv4Addr::new(203, 0, 113, 1),
         peer_asn: 64512 + worker as u32,
+        peer_type: 0,
+        peer_distinguisher: 0,
         prefix_addr: map_to_ipv6(prefix),
         prefix_len: 24,
+        path_id: None,
         is_post_policy: false,
         is_adj_rib_out: false,
         announced,
@@ -282,7 +285,7 @@ fn worker_hot_path(worker_id: usize, updates_per_worker: u32) -> u64 {
         let key = i / 2 + (worker_id as u32 * 1_000_000);
         let update = sample_update(worker_id, key, announced, Arc::clone(&shared_attrs), ts);
         if state
-            .update(&update.router_addr, &update.peer_addr, &update)
+            .update(&update.router_addr, &update.peer_key(), &update)
             .unwrap_or(false)
         {
             serializer::serialize_update_into(&update, &mut out);
@@ -421,4 +424,46 @@ fn main() {
             std::process::exit(2);
         }
     }
+}
+
+// The allocation counter is global. Keep this as the only test in this binary
+// and finish parsing the message before measuring the projection.
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "../../tests/frames/mod.rs"]
+mod frames;
+
+#[test]
+fn disjoint_withdrawals_cost_no_more_allocations_than_announcements() {
+    use arancini_lib::update::{decode_updates, new_metadata};
+    use bgpkit_parser::bmp::messages::BmpMessageBody;
+
+    let classic = (1..=64)
+        .flat_map(|i| [32, 192, 0, 2, i])
+        .collect::<Vec<u8>>();
+    let measure = |withdraw| {
+        let mut frame = frames::update(0, &classic, &frames::ipv6(None, withdraw), false);
+        let data = bgpkit_parser::parse_bmp_msg(&mut frame).unwrap();
+        let meta = new_metadata("192.0.2.1:11019".parse().unwrap(), &data).unwrap();
+        let BmpMessageBody::RouteMonitoring(message) = data.message_body else {
+            panic!("expected UPDATE")
+        };
+        ALLOC_TRACKING_ENABLED.store(true, Ordering::Relaxed);
+        let start = alloc_snapshot();
+        let routes = decode_updates(message, meta).unwrap();
+        let cost = alloc_snapshot().delta(start);
+        ALLOC_TRACKING_ENABLED.store(false, Ordering::Relaxed);
+        assert!(cost.alloc_calls > 0 && cost.alloc_bytes > 0);
+        assert_eq!(routes.len(), 65);
+        assert!(routes[..64].iter().all(|r| r.announced));
+        assert_eq!(routes[64].announced, !withdraw);
+        cost
+    };
+    measure(false);
+    measure(true);
+    let baseline = measure(false);
+    let mixed = measure(true);
+    eprintln!("all announcements: {baseline:?}, disjoint withdrawal: {mixed:?}");
+    assert!(mixed.alloc_calls <= baseline.alloc_calls);
+    assert!(mixed.alloc_bytes <= baseline.alloc_bytes);
 }

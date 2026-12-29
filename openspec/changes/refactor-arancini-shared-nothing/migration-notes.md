@@ -4,8 +4,8 @@
 These notes cover downstream systems that currently consume Risotto Kafka topic payloads and will move to Arancini JetStream subjects.
 
 ## Payload Compatibility
-- Cap'n Proto `Update` payload format is unchanged.
-- Existing payload decoders can be reused without schema changes.
+Before reusing a decoder, check the [route update format](../../../README.md#route-update-format)
+for optional attribute handling, ADD-PATH negotiation and snapshot compatibility.
 
 ## Routing Model Change
 - Legacy routing:
@@ -24,7 +24,7 @@ These notes cover downstream systems that currently consume Risotto Kafka topic 
 - JetStream subject options:
   - All updates: `arancini.updates.>`
   - Single router: `arancini.updates.<router_ip>.>`
-  - Single router+peer: `arancini.updates.<router_ip>.<peer_asn>.>`
+  - All peers with the same ASN on one router: `arancini.updates.<router_ip>.<peer_asn>.>`
   - AFI/SAFI-specific: `arancini.updates.*.*.<afi_safi>`
 
 ## Consumer Acknowledgement

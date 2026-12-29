@@ -5,7 +5,7 @@ The system SHALL bridge worker output from monoio ingest threads to a dedicated 
 
 #### Scenario: Update handoff to sidecar
 - **WHEN** a worker emits a curated update
-- **THEN** the serialized update is enqueued to the sidecar channel without awaiting broker I/O
+- **THEN** the update is enqueued for serialization by the sidecar without awaiting broker I/O
 
 ### Requirement: JetStream Async Publish
 The system SHALL publish updates to NATS JetStream using async publish operations and process server ACKs outside the worker hot path.

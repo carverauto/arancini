@@ -10,9 +10,9 @@ Arancini is a high-performance fork of [Risotto](https://github.com/nxthdr/risot
 
 ## Key Features
 
-- **Thread-per-Core Architecture:** Powered by `monoio` and `io_uring`, Arancini pins worker threads to physical CPU cores, eliminating context switching and lock contention.
+- **Thread-per-Core Architecture:** Arancini uses `monoio` and `io_uring` and attempts to pin each worker to a CPU core. Each connection stays on one worker.
 - **Zero-Copy Ingest:** Utilizes registered buffer rings to DMA packets directly from the kernel to userspace.
-- **Shared-Nothing State:** Curation state is sharded across workers. Each core manages its own RIB, enabling lock-free deduplication and synthetic withdraw generation.
+- **Shared-Nothing State:** Each worker manages its own RIB for deduplication and synthetic withdrawals.
 - **NATS JetStream Native:** Replaces Kafka with high-performance async publishing to NATS, supporting fine-grained subject schemas (e.g., `arancini.updates.v4_192_0_2_1.64512.1_1`).
 - **Cloud-Native Persistence:** Supports state snapshots to local storage or NATS Object Store for seamless recovery in Kubernetes environments.
 
@@ -41,7 +41,7 @@ Arancini maintains a high-fidelity representation of connected routers and their
 
 - **Duplicate Suppression:** Suppresses redundant prefix announcements caused by BMP session resets or router restarts.
 - **Synthetic Withdraws:** Automatically generates withdraw messages when a Peer Down notification is received, even if the router fails to send them.
-- **Stateless Mode:** For pure telemetry ingestion without curation, Arancini can be configured to forward all updates as-is, bypassing the state store.
+- **Curation disabled:** `--curation-disable` bypasses duplicate suppression and synthetic withdrawals. [Route decoding](#route-update-format) still uses the connection's negotiated capabilities.
 
 ## Architecture: Arancini vs. Risotto
 
@@ -51,7 +51,7 @@ While Risotto provides a robust standard async implementation, Arancini is built
 |---|---|---|
 | Async Runtime | Tokio (Work-Stealing) | Monoio (Thread-per-Core) |
 | I/O Driver | Epoll / Kqueue | Linux `io_uring` |
-| State Locking | Global `Arc<Mutex>` | Lock-Free Shards |
+| State Locking | Global `Arc<Mutex>` | One mutex per worker shard |
 | Messaging | Kafka / Redpanda | NATS JetStream |
 | Memory Path | Heap-allocated `Vec` | Registered `BufRing` |
 
@@ -112,6 +112,59 @@ integration/bench/risotto-vs-arancini-bird-saturating-report.md
 ```
 
 Use the report to capture current throughput and latency numbers for your target profile and host.
+
+## Route update format
+
+Each NATS message carries one unpacked, stream-framed
+[Cap'n Proto Update](arancini/schemas/update.capnp). The default subject is
+`arancini.updates.<router>.<peer-asn>.<afi>_<safi>`.
+Router, peer, prefix and next-hop addresses use 16 bytes, with IPv4 mapped
+to IPv6. A missing next hop has a null data pointer. An explicit `::` has
+16 zero bytes. An IPv6 network with a mapped-looking address and a prefix
+length greater than 32 stays IPv6. The collector clears bits beyond the
+prefix length before matching or encoding a route. If one BGP UPDATE
+both announces and withdraws the same network in the same AFI/SAFI
+with the same optional path ID, the announcement takes precedence.
+Withdrawals for other path IDs still apply.
+
+Read `pathId` only when `hasPathId` is set. Zero is a valid identifier.
+Keep a `RouteSession` for each BMP connection and pass it to
+`process_bmp_message`. For BMP v3, it remembers the ADD-PATH families negotiated by
+both OPENs for each direction. Without a Peer Up, routes are decoded as
+ordinary prefixes without ADD-PATH. Send a Peer Up before routing updates
+on a new session. If your collector decodes peer lifecycle messages itself,
+pass Peer Up (including both OPENs), Peer Down and Termination to
+`RouteSession::observe` in arrival order. Use `RouteSession::decode` for
+Route Monitoring frames.
+
+Within each router, identify a peer by `peerType`, `peerDistinguisher`,
+peer address, ASN and BGP ID. Two routing instances can reuse the same
+peer address, prefix and path identifier. Match withdrawals to announcements
+by peer, `isPostPolicy`, `isAdjRibOut`, AFI/SAFI, network and optional path ID.
+Use the subject's AFI/SAFI or read the MP_REACH fields for announcements
+and the MP_UNREACH fields for withdrawals. Classic IPv4 unicast uses
+`1_1` and omits both sets of MP fields.
+
+Curation tracks the address family and optional path identifier for each
+route and preserves both in snapshots and synthetic withdrawals. Each
+worker restores its table from a `v2` local file or NATS snapshot when
+available. On upgrade from older snapshots, workers start empty and
+rebuild from incoming routes because the old format lacks path identifiers.
+
+Synthetic withdrawals set `synthetic = true` and `announced = false`.
+They carry the triggering BMP message's timestamp in `timeBmpHeaderNs`.
+If the router timestamp is missing, this field stays zero even when the
+receiver uses `timeReceivedNs` to order events.
+
+Read each optional scalar only when its corresponding `has...` bit is set.
+For example, `hasMultiExitDisc = true` with `multiExitDisc = 0` is an explicit
+MED of zero. The aggregation AS and BGP identifier have separate presence
+bits. Enable the matching producer and reader together. A frame produced
+without presence bits cannot distinguish an omitted attribute from zero.
+
+Run `cargo test --locked -p arancini --test route` to exercise the wire
+contract and `cargo bench --locked -p arancini --bench encode_update` to
+compare owned frames and buffer reuse across different path lengths.
 
 ## NATS JetStream mTLS
 

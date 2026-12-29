@@ -11,7 +11,7 @@ The system SHALL maintain curation state as worker-local shards instead of a sin
 The system SHALL preserve deduplication and synthetic-withdraw semantics within each shard for owned sessions.
 
 #### Scenario: Duplicate announcement in owned shard
-- **WHEN** an already-present prefix announcement is received for a worker-owned session
+- **WHEN** a peer repeats an announcement for the same address family, network and optional path ID in a worker-owned session
 - **THEN** the update is suppressed according to curation rules
 
 #### Scenario: Missing withdraw synthesis
@@ -23,8 +23,8 @@ The system SHALL persist and restore each shard independently to support restart
 
 #### Scenario: Periodic persistence
 - **WHEN** the snapshot interval elapses
-- **THEN** each worker writes a snapshot of its local shard to configured backing storage (NATS KV or NVMe store)
+- **THEN** each worker writes a snapshot of its local shard to the [configured backend](../../design.md#state-persistence)
 
 #### Scenario: Startup recovery
-- **WHEN** Arancini starts with existing snapshots
+- **WHEN** Arancini starts with [compatible snapshots](../../../../../README.md#route-update-format)
 - **THEN** worker shards are restored from persisted state before steady-state processing begins

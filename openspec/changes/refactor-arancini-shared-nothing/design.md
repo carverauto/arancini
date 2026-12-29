@@ -7,7 +7,7 @@ Hot-path profiling and code review found several pre-existing failure modes in t
 - Goals:
   - Remove known baseline choke points before and during the runtime pivot.
   - Minimize ingest overhead with `io_uring` and fixed registered buffers.
-  - Enforce deterministic per-session core ownership for lock-free local state mutation.
+  - Enforce deterministic per-session core ownership to keep curation state local to each worker.
   - Decouple hot-path parsing from NATS client runtime via a high-performance bridge.
   - Support horizontal scaling with CPU cores and reduce global contention.
   - Keep update schema contract (Cap'n Proto payload) stable unless explicitly versioned.
@@ -34,7 +34,7 @@ Hot-path profiling and code review found several pre-existing failure modes in t
    - No global mutex around all router/peer state.
 
 4. **NATS Bridge and Sidecar**
-   - Worker serializes update and pushes bytes into bounded lock-free `crossfire` MPSC channel.
+   - Workers share a bounded `crossfire` MPSC channel with the sidecar.
    - Dedicated Tokio sidecar owns NATS JetStream client and publish pipeline.
    - Sidecar handles server ACK futures asynchronously to keep worker hot path non-blocking.
 
@@ -71,11 +71,10 @@ Before or in parallel with full Arancini cutover, the implementation must remove
 1. BMP session accepted by worker core.
 2. Packet read via `io_uring` fixed buffers.
 3. Update decoded and curated against local shard.
-4. Update serialized (Cap'n Proto direct-to-buffer path).
-5. Serialized payload forwarded to sidecar via channel.
-6. Sidecar publishes to JetStream subject:
-   - `arancini.updates.<router_ip>.<peer_asn>.<afi_safi>`
-7. ACK handled off hot path; failures produce retries/metrics.
+4. Worker sends the Rust `Update` through the channel.
+5. The sidecar encodes and publishes the [route update](../../../README.md#route-update-format).
+6. The sidecar drains pending acknowledgements even when updates stop arriving.
+   It counts successes and failures and logs errors.
 
 ## Backpressure Strategy
 - Worker-to-sidecar channels are bounded.
@@ -86,9 +85,9 @@ Before or in parallel with full Arancini cutover, the implementation must remove
 ## State Persistence
 - Each worker periodically snapshots its shard independently.
 - Allowed targets:
-  - NATS KV bucket (for simple control-plane integration)
+  - NATS Object Store for shard data with a manifest in NATS KV
   - Local NVMe-backed store (for lower latency persistence)
-- Restore process reconstructs per-core shard ownership at startup.
+- At startup, each worker loads its own [compatible snapshot](../../../README.md#route-update-format).
 
 ## System and Socket Tuning
 - Linux host sysctl profile is required for target throughput class:
@@ -118,6 +117,6 @@ Before or in parallel with full Arancini cutover, the implementation must remove
 - Bridge throughput bottleneck:
   - Mitigate with bounded channels, queue-depth telemetry, and sidecar throughput profiling.
 - ACK backlog under broker stress:
-  - Mitigate with asynchronous ACK processing and retry/error policy.
+  - The sidecar pauses reads from the channel at the configured in-flight limit until an acknowledgement completes.
 - Ownership drift during reconnect storms:
   - Mitigate with strict session-to-worker invariants and ownership-focused tests.
